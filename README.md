@@ -1,4 +1,10 @@
+<div align="center">
+
+<img src="https://raw.githubusercontent.com/goldstac/SyntheraQr/main/logo.jpg" alt="SyntheraQr logo" width="128"/>
+
 # SyntheraQr CLI
+
+</div>
 
 Ultra-modern QR code generator for the terminal — the CLI sibling of
 [SyntheraQr](https://github.com/goldstac/SyntheraQr). Generate, customize,
