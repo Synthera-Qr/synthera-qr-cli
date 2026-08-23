@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/goldstac/SyntheraQr/main/logo.jpg" alt="SyntheraQr logo" width="128"/>
+<img src="logo.png" alt="SyntheraQr logo" width="128"/>
 
 # SyntheraQr CLI
 
