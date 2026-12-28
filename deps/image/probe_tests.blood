@@ -1,0 +1,508 @@
+namespace image.tests
+
+pub fn put_be32(mut out: Vec<u8>, value: u32) {
+    out.push((value >> 24).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 8).to_u8())
+    out.push(value.to_u8())
+}
+
+pub fn put_le32(mut out: Vec<u8>, value: u32) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 24).to_u8())
+}
+
+pub fn set_le32(mut out: Vec<u8>, at: u64, value: u32) {
+    out[at] = value.to_u8()
+    out[at + 1] = (value >> 8).to_u8()
+    out[at + 2] = (value >> 16).to_u8()
+    out[at + 3] = (value >> 24).to_u8()
+}
+
+pub fn chunk(mut out: Vec<u8>, kind: [u8], payload: [u8]) {
+    put_be32(mut out, payload.len.to_u32())
+    let crc_at = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_of()[crc_at..out.len()])
+    put_be32(mut out, crc)
+}
+
+pub fn png(w: u32, h: u32, depth: u8, color: u8, transparent: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(80)
+    out.push_bytes(b"\x89PNG\x0d\x0a\x1a\x0a")
+    let ihdr: Vec<u8> = Vec.with_capacity_u8(13)
+    put_be32(mut ihdr, w)
+    put_be32(mut ihdr, h)
+    ihdr.push(depth)
+    ihdr.push(color)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    chunk(mut out, b"IHDR", ihdr)
+    if color == 3 {
+        chunk(mut out, b"PLTE", b"\x00\x00\x00\xff\xff\xff")
+        if transparent { chunk(mut out, b"tRNS", b"\x00") }
+    } else if transparent {
+        if color == 0 { chunk(mut out, b"tRNS", b"\x00\x00") }
+        if color == 2 { chunk(mut out, b"tRNS", b"\x00\x00\x00\x00\x00\x00") }
+    }
+    chunk(mut out, b"IDAT", b"")
+    out
+}
+
+pub fn jpeg(marker: u8, w: u32, h: u32, components: u8, precision: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(64)
+    out.push_bytes(b"\xff\xd8\xff\xe1\x00\x0bAPP1\x00\xff\xc0\x00\x0b")
+    out.push(0xff)
+    out.push(marker)
+    let segment_len = 8 + components.to_u32() * 3
+    out.push((segment_len >> 8).to_u8())
+    out.push(segment_len.to_u8())
+    out.push(precision)
+    out.push((h >> 8).to_u8())
+    out.push(h.to_u8())
+    out.push((w >> 8).to_u8())
+    out.push(w.to_u8())
+    out.push(components)
+    for i in 0..components.to_u64() {
+        out.push(i.to_u8() + 1)
+        out.push(0x11)
+        out.push(0)
+    }
+    out
+}
+
+pub fn gif(transparent: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(40)
+    out.push_bytes(b"GIF89a\x03\x00\x02\x00\x00\x00\x00")
+    if transparent { out.push_bytes(b"\x21\xf9\x04\x01\x00\x00\x00\x00") }
+    out.push_bytes(b"\x2c\x00\x00\x00\x00\x03\x00\x02\x00\x00")
+    out
+}
+
+pub fn riff(chunks: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(chunks.len() + 12)
+    out.push_bytes(b"RIFF")
+    put_le32(mut out, chunks.len().to_u32() + 4)
+    out.push_bytes(b"WEBP")
+    out.push_bytes(chunks)
+    out
+}
+
+pub fn webp_chunk(kind: [u8], payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(payload.len + 9)
+    out.push_bytes(kind)
+    put_le32(mut out, payload.len.to_u32())
+    out.push_bytes(payload)
+    if payload.len % 2 == 1 { out.push(0) }
+    out
+}
+
+pub fn webp_lossless(w: u32, h: u32, alpha: bool) -> Vec<u8> {
+    let bits = (w - 1) | ((h - 1) << 14) | (if alpha { 0x10000000 } else { 0 })
+    let payload: Vec<u8> = Vec.with_capacity_u8(5)
+    payload.push(0x2f)
+    put_le32(mut payload, bits)
+    riff(webp_chunk(b"VP8L", payload))
+}
+
+pub fn webp_vp8x(w: u32, h: u32, flags: u8) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity_u8(10)
+    payload.push(flags)
+    payload.push_bytes(b"\x00\x00\x00")
+    for shift in [0u32, 8, 16] { payload.push(((w - 1) >> shift).to_u8()) }
+    for shift in [0u32, 8, 16] { payload.push(((h - 1) >> shift).to_u8()) }
+    webp_chunk(b"VP8X", payload)
+}
+
+pub fn webp_lossy_payload(w: u32, h: u32) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity_u8(10)
+    payload.push_bytes(b"\x10\x00\x00\x9d\x01\x2a")
+    payload.push((w & 0x3fff).to_u8())
+    payload.push(((w & 0x3fff) >> 8).to_u8())
+    payload.push((h & 0x3fff).to_u8())
+    payload.push(((h & 0x3fff) >> 8).to_u8())
+    payload
+}
+
+pub fn webp_lossy(w: u32, h: u32) -> Vec<u8> {
+    riff(webp_chunk(b"VP8 ", webp_lossy_payload(w, h)))
+}
+
+pub fn webp_extended(w: u32, h: u32) -> Vec<u8> {
+    let chunks = webp_vp8x(w, h, 0x10)
+    chunks.push_bytes(webp_chunk(b"ALPH", b"\x00"))
+    chunks.push_bytes(webp_chunk(b"VP8 ", webp_lossy_payload(w, h)))
+    riff(chunks)
+}
+
+pub fn webp_extended_lossless(with_alpha_chunk: bool) -> Vec<u8> {
+    let chunks = webp_vp8x(19, 11, 0x10)
+    if with_alpha_chunk { chunks.push_bytes(webp_chunk(b"ALPH", b"\x00")) }
+    let bits = (19 - 1) | ((11 - 1) << 14)
+    let payload: Vec<u8> = Vec.with_capacity_u8(5)
+    payload.push(0x2f)
+    put_le32(mut payload, bits)
+    chunks.push_bytes(webp_chunk(b"VP8L", payload))
+    riff(chunks)
+}
+
+pub fn webp_animation() -> Vec<u8> {
+    let chunks = webp_vp8x(19, 11, 0x02)
+    chunks.push_bytes(webp_chunk(b"ANIM", b"\xff\xff\xff\xff\x00\x00"))
+    let frame: Vec<u8> = Vec.with_capacity_u8(16)
+    for _ in 0..6 { frame.push(0) }
+    for shift in [0u32, 8, 16] { frame.push((18 >> shift).to_u8()) }
+    for shift in [0u32, 8, 16] { frame.push((10 >> shift).to_u8()) }
+    frame.push_bytes(b"\x00\x00\x00\x00")
+    frame.push_bytes(webp_chunk(b"VP8 ", webp_lossy_payload(19, 11)))
+    chunks.push_bytes(webp_chunk(b"ANMF", frame))
+    riff(chunks)
+}
+
+pub fn bmp(w: u32, raw_h: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(58)
+    for _ in 0..58 { out.push(0) }
+    out[0] = 'B'
+    out[1] = 'M'
+    set_le32(mut out, 2, 58)
+    set_le32(mut out, 10, 54)
+    set_le32(mut out, 14, 40)
+    set_le32(mut out, 18, w)
+    set_le32(mut out, 22, raw_h)
+    out[26] = 1
+    out[28] = 24
+    out
+}
+
+pub fn bmp_bitfields(dib: u32, bits: u32, compression: u32, pixel_offset: u32) -> Vec<u8> {
+    let size = if pixel_offset > 14 + dib { pixel_offset } else { 14 + dib }
+    let out: Vec<u8> = Vec.with_capacity_u8(size.to_u64())
+    for _ in 0..size.to_u64() { out.push(0) }
+    out[0] = 'B'
+    out[1] = 'M'
+    set_le32(mut out, 2, size)
+    set_le32(mut out, 10, pixel_offset)
+    set_le32(mut out, 14, dib)
+    set_le32(mut out, 18, 1)
+    set_le32(mut out, 22, 1)
+    out[26] = 1
+    out[28] = bits.to_u8()
+    set_le32(mut out, 30, compression)
+    out
+}
+
+pub fn outcome(bytes: [u8], caps: image.Caps) -> Result<image.Header, image.Error> {
+    try { .Ok(image.inspect(bytes, caps)?) } catch { err => .Err(err) }
+}
+
+test "PNG probes all source channel layouts and tRNS" {
+    let rgba = image.inspect(png(320, 200, 8, 6, false), image.Caps.default())?
+    assert rgba == image.Header { format: .Png, w: 320, h: 200, channels: 4, has_alpha: true }
+    let palette = image.inspect(png(17, 9, 4, 3, true), image.Caps.default())?
+    assert palette == image.Header { format: .Png, w: 17, h: 9, channels: 1, has_alpha: true }
+    let gray = image.inspect(png(8, 8, 1, 0, false), image.Caps.default())?
+    assert gray.channels == 1 && !gray.has_alpha
+}
+
+test "PNG validates IHDR CRC and checks dimensions before pixel allocation" {
+    let bad = png(1, 1, 8, 6, false)
+    bad[29] ^= 1
+    assert outcome(bad, image.Caps.default()) is .Err(.Malformed)
+    let huge = png(100000, 100000, 8, 6, false)
+    assert outcome(huge, image.Caps.default()) is .Err(.PixelLimit { w: 100000, h: 100000 })
+    assert image.probe(huge, image.Caps.default()) is .None
+    let illegal = png(1, 1, 8, 6, false)
+    illegal[16] = 0x80
+    let crc = std.hash.crc32(illegal.view_of()[12..29])
+    illegal[29] = (crc >> 24).to_u8()
+    illegal[30] = (crc >> 16).to_u8()
+    illegal[31] = (crc >> 8).to_u8()
+    illegal[32] = crc.to_u8()
+    assert outcome(illegal, image.Caps { max_pixels: 0x80000000 }) is .Err(.Malformed)
+}
+
+test "JPEG skips embedded metadata markers and accepts baseline progressive and CMYK" {
+    let baseline = image.inspect(jpeg(0xc0, 640, 480, 3, 8), image.Caps.default())?
+    assert baseline == image.Header { format: .Jpeg, w: 640, h: 480, channels: 3, has_alpha: false }
+    let progressive = image.inspect(jpeg(0xc2, 32, 16, 3, 8), image.Caps.default())?
+    assert progressive.w == 32 && progressive.h == 16
+    let cmyk = image.inspect(jpeg(0xc0, 32, 32, 4, 8), image.Caps.default())?
+    assert cmyk.channels == 4 && !cmyk.has_alpha
+}
+
+test "JPEG rejects unsupported precision arithmetic coding truncation and bombs" {
+    assert outcome(jpeg(0xc0, 1, 1, 1, 12), image.Caps.default()) is .Err(.Unsupported)
+    assert outcome(jpeg(0xc9, 1, 1, 1, 8), image.Caps.default()) is .Err(.Unsupported)
+    let truncated = jpeg(0xc0, 1, 1, 1, 8)
+    truncated.truncate(12)
+    assert outcome(truncated, image.Caps.default()) is .Err(.Malformed)
+    assert outcome(jpeg(0xc0, 65535, 65535, 3, 8), image.Caps.default()) is .Err(.PixelLimit { w: 65535, h: 65535 })
+}
+
+test "GIF probes the canvas and first-frame transparency" {
+    let plain = image.inspect(gif(false), image.Caps.default())?
+    assert plain == image.Header { format: .Gif, w: 3, h: 2, channels: 1, has_alpha: false }
+    let transparent = image.inspect(gif(true), image.Caps.default())?
+    assert transparent.has_alpha && transparent.channels == 1
+}
+
+test "WebP probes lossy lossless extended and animated headers" {
+    let plain = image.inspect(webp_lossless(320, 200, false), image.Caps.default())?
+    assert plain == image.Header { format: .Webp, w: 320, h: 200, channels: 3, has_alpha: false }
+    let alpha = image.inspect(webp_lossless(7, 5, true), image.Caps.default())?
+    assert alpha.channels == 4 && alpha.has_alpha
+    let lossy = image.inspect(webp_lossy(23, 13), image.Caps.default())?
+    assert lossy.w == 23 && lossy.h == 13 && lossy.channels == 3 && !lossy.has_alpha
+    let extended = image.inspect(webp_extended(19, 11), image.Caps.default())?
+    assert extended.w == 19 && extended.h == 11 && extended.has_alpha
+    let animated = image.inspect(webp_animation(), image.Caps.default())?
+    assert animated.w == 19 && animated.h == 11 && !animated.has_alpha
+}
+
+test "WebP rejects inconsistent alpha and animation containers" {
+    assert outcome(webp_extended_lossless(true), image.Caps.default()) is .Err(.Malformed)
+    assert outcome(webp_extended_lossless(false), image.Caps.default()) is .Err(.Malformed)
+    let no_alpha_flag = webp_vp8x(19, 11, 0)
+    no_alpha_flag.push_bytes(webp_chunk(b"ALPH", b"\x00"))
+    no_alpha_flag.push_bytes(webp_chunk(b"VP8 ", webp_lossy_payload(19, 11)))
+    assert outcome(riff(no_alpha_flag), image.Caps.default()) is .Err(.Malformed)
+    let missing_anim = webp_animation()
+    missing_anim[12 + 8] = 0
+    assert outcome(missing_anim, image.Caps.default()) is .Err(.Malformed)
+}
+
+test "BMP handles signed top-down height without negating INT_MIN" {
+    let top_down = image.inspect(bmp(640, 0xfffffd80), image.Caps.default())?
+    assert top_down == image.Header { format: .Bmp, w: 640, h: 640, channels: 3, has_alpha: false }
+    assert outcome(bmp(1, 0x80000000), image.Caps.default()) is .Err(.Malformed)
+}
+
+test "BMP alpha requires real bitfields and complete masks" {
+    let v4_rgb = bmp_bitfields(108, 24, 0, 122)
+    v4_rgb[66] = 1
+    let rgb = image.inspect(v4_rgb, image.Caps.default())?
+    assert rgb.channels == 3 && !rgb.has_alpha
+    let argb16 = bmp_bitfields(56, 16, 3, 70)
+    argb16[66] = 1
+    let rgba = image.inspect(argb16, image.Caps.default())?
+    assert rgba.channels == 4 && rgba.has_alpha
+    assert outcome(bmp_bitfields(40, 32, 3, 54), image.Caps.default()) is .Err(.Malformed)
+    assert outcome(bmp_bitfields(64, 24, 0, 78), image.Caps.default()) is .Err(.Unsupported)
+}
+
+test "normalize returns dimensions and exact base64 accounting at the cap" {
+    let bytes = png(10000, 10000, 8, 6, false)
+    let normalized = image.normalize(bytes, image.Limits.default())
+    assert normalized is .SizeError { w: 10000, h: 10000, .. }
+    if normalized is .SizeError { input_base64_bytes, .. } {
+        assert input_base64_bytes == 60
+    }
+    assert image.normalize(png(1, 1, 8, 6, false), image.Limits.default()) is .DecodeError
+}
+
+test "ABI uses caller storage and typed status codes" {
+    let out: [u8; 16] = [0xa5; 16]
+    let status = image.abi.c_probe(png(320, 200, 8, 6, false), 32000000, mut out)
+    assert status == image.abi.OK && std.bytes.load_u32_le(out, 0) == 320 && std.bytes.load_u32_le(out, 4) == 200
+    assert out[8] == 1 && out[9] == 4 && out[10] == 1
+    for i in 11..16 { assert out[i] == 0 }
+    let unsupported: [u8; 16] = [0xa5; 16]
+    assert image.abi.c_probe(b"not an image", 32000000, mut unsupported) == image.abi.UNSUPPORTED
+    for i in 0..16 { assert unsupported[i] == 0 }
+    let small: [u8; 15] = [9; 15]
+    assert image.abi.c_probe(png(1, 1, 8, 6, false), 32000000, mut small) == image.abi.OUTPUT_TOO_SMALL
+    assert small[0] == 9
+}
+
+test "ABI normalize reports a size error in caller storage" {
+    let out: [u8; 16] = [0xa5; 16]
+    let bytes = png(10000, 10000, 8, 6, false)
+    let status = image.abi.c_normalize(bytes, 2000, 2000, 5242880, 32000000, true, 0x00ff_ffff, mut out)
+    assert status == -3 && std.bytes.load_u32_le(out, 0) == 10000 && std.bytes.load_u32_le(out, 4) == 10000
+    assert std.bytes.load_u64_le(out, 8) == 60
+}
+
+test "PngChunk.check_crc and decode_source reject mismatched or truncated buffers" {
+    let caps = image.Caps.default()
+    let png_bytes = image.png_encode(image.Image { w: 1, h: 1, pixels: [9u8, 8, 7, 255] })?
+    let ihdr = image.png_chunk(png_bytes.view_of(), 8)?
+    ihdr.check_crc(png_bytes.view_of())?
+    for cut in [0u64, 12, 24, 32] {
+        assert (try ihdr.check_crc(png_bytes.view_of()[0..cut])) is .Err(.Malformed)
+    }
+
+    let qoi_bytes = image.qoi_encode(image.Image { w: 1, h: 1, pixels: [1u8, 2, 3, 255] })?
+    let ppm_bytes: Vec<u8> = b"P6\n1 1\n255\nABC".to_vec()
+    let webp_bytes = image.webp_encode(image.Image { w: 1, h: 1, pixels: [4u8, 5, 6, 255] })?
+    let samples: [Vec<u8>; 4] = [png_bytes.clone(), qoi_bytes, ppm_bytes, webp_bytes]
+    for si in 0..4u64 {
+        let data = samples[si].view_of()
+        let s_short = image.image_source(data, caps)?
+        let r_short: Result<image.Image, image.Error> = try {
+            .Ok(image.decode_source(data[0..2], move s_short, caps, .Fancy)?)
+        } catch { err => .Err(err) }
+        assert r_short is .Err(.Malformed)
+
+        let zeros: Vec<u8> = Vec.filled(data.len(), 0u8)
+        let s_zero = image.image_source(data, caps)?
+        let out: Vec<u8> = [0xaa, 0xbb]
+        let r_zero: Result<image.Header, image.Error> = try {
+            .Ok(image.decode_source_into(zeros.view_of(), move s_zero, caps, .Fancy, mut out)?)
+        } catch { err => .Err(err) }
+        assert r_zero is .Err(.Malformed)
+        assert out.view_of().eq([0xaa, 0xbb])
+    }
+
+    let s_empty = image.image_source(png_bytes.view_of(), caps)?
+    let fresh: Vec<u8> = []
+    let hdr = image.decode_source_into(png_bytes.view_of(), move s_empty, caps, .Fancy, mut fresh)?
+    assert hdr.w == 1 && hdr.h == 1 && fresh.view_of().eq([9u8, 8, 7, 255])
+
+    let s_append = image.image_source(png_bytes.view_of(), caps)?
+    let _ = image.decode_source_into(png_bytes.view_of(), move s_append, caps, .Fancy, mut fresh)?
+    assert fresh.view_of().eq([9u8, 8, 7, 255, 9, 8, 7, 255])
+}
+
+priv fn expect_decode_malformed(orig: [u8], bad: [u8], caps: image.Caps) fails { image.Error } {
+    let s1 = image.image_source(orig, caps)?
+    let r1: Result<image.Image, image.Error> = try {
+        .Ok(image.decode_source(bad, move s1, caps, .Fancy)?)
+    } catch { err => .Err(err) }
+    assert r1 is .Err(.Malformed)
+
+    let s2 = image.image_source(orig, caps)?
+    let out: Vec<u8> = [0x5au8]
+    let r2: Result<image.Header, image.Error> = try {
+        .Ok(image.decode_source_into(bad, move s2, caps, .Fancy, mut out)?)
+    } catch { err => .Err(err) }
+    assert r2 is .Err(.Malformed) && out.view_of().eq([0x5au8])
+}
+
+test "decode_source rejects same-length header substitutions" {
+    let caps = image.Caps.default()
+
+    let png_bytes = image.png_encode(image.Image { w: 1, h: 1, pixels: [9u8, 8, 7, 255] })?
+    for pos in [0u64, 7, 11, 12, 19, 24, 32] {
+        let bad = png_bytes.clone()
+        bad[pos] ^= 0x01u8
+        expect_decode_malformed(png_bytes.view_of(), bad.view_of(), caps)?
+    }
+    let bad_interlace = png_bytes.clone()
+    bad_interlace[28] = 1u8
+    let ihdr_crc = std.hash.crc32(bad_interlace.view_of()[12..29])
+    bad_interlace[29] = (ihdr_crc >> 24).to_u8()
+    bad_interlace[30] = (ihdr_crc >> 16).to_u8()
+    bad_interlace[31] = (ihdr_crc >> 8).to_u8()
+    bad_interlace[32] = ihdr_crc.to_u8()
+    expect_decode_malformed(png_bytes.view_of(), bad_interlace.view_of(), caps)?
+
+    let pal_png: Vec<u8> = Vec.with_capacity_u8(100)
+    pal_png.push_bytes(b"\x89PNG\x0d\x0a\x1a\x0a")
+    chunk(mut pal_png, b"IHDR", b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x03\x00\x00\x00")
+    chunk(mut pal_png, b"PLTE", b"\x11\x22\x33")
+    chunk(mut pal_png, b"tRNS", b"\x80")
+    chunk(mut pal_png, b"IDAT", b"\x78\x01\x01\x02\x00\xfd\xff\x00\x00\x00\x02\x00\x01")
+    chunk(mut pal_png, b"IEND", b"")
+    let pal_src = image.image_source(pal_png.view_of(), caps)?
+    let pal_img = image.decode_source(pal_png.view_of(), move pal_src, caps, .Fancy)?
+    assert pal_img.pixels.view_of().eq([0x11u8, 0x22, 0x33, 0x80])
+    let bad_plte = pal_png.clone()
+    bad_plte[41] ^= 0x01u8
+    expect_decode_malformed(pal_png.view_of(), bad_plte.view_of(), caps)?
+    let bad_trns = pal_png.clone()
+    bad_trns[56] ^= 0x01u8
+    expect_decode_malformed(pal_png.view_of(), bad_trns.view_of(), caps)?
+
+    let ppm_bytes: Vec<u8> = b"P6\n1 1\n255\nABC".to_vec()
+    expect_decode_malformed(ppm_bytes.view_of(), b"P6\n1 1\n128\nABC", caps)?
+    expect_decode_malformed(ppm_bytes.view_of(), b"P6\n2 1\n255\nABC", caps)?
+    expect_decode_malformed(ppm_bytes.view_of(), b"P5\n1 1\n255\nABC", caps)?
+    expect_decode_malformed(ppm_bytes.view_of(), b"X6\n1 1\n255\nABC", caps)?
+    expect_decode_malformed(b"P6\n1 1\n255\nABCD", b"P6\n1 1\n 255\nABC", caps)?
+    expect_decode_malformed(b"P6\n1 1\n255\n1 2 3", b"P3\n1 1\n255\n1 2 3", caps)?
+    let ppm_ok_src = image.image_source(ppm_bytes.view_of(), caps)?
+    let ppm_ok = image.decode_source(ppm_bytes.view_of(), move ppm_ok_src, caps, .Fancy)?
+    assert ppm_ok.pixels.view_of().eq(['A', 'B', 'C', 255u8])
+
+    let webp_lossless_bytes = image.webp_encode(image.Image { w: 1, h: 1, pixels: [4u8, 5, 6, 255] })?
+    for pos in [0u64, 8, 12] {
+        let bad = webp_lossless_bytes.clone()
+        bad[pos] ^= 0x01u8
+        expect_decode_malformed(webp_lossless_bytes.view_of(), bad.view_of(), caps)?
+    }
+    provide { std.sys.SystemFs } {
+        let webp_lossy_bytes = std.sys.Fs.read("pkg/image/fixtures/webp/lossy/simple-rgb.webp")?
+        for pos in [0u64, 8, 12] {
+            let bad = webp_lossy_bytes.clone()
+            bad[pos] ^= 0x01u8
+            expect_decode_malformed(webp_lossy_bytes.view_of(), bad.view_of(), caps)?
+        }
+        let webp_ok_src = image.image_source(webp_lossy_bytes.view_of(), caps)?
+        let _ = image.decode_source(webp_lossy_bytes.view_of(), move webp_ok_src, caps, .Fancy)?
+    }
+
+    let jpeg_bytes = image.jpeg_encode(image.Image { w: 1, h: 1, pixels: [10u8, 20, 30, 255] }, 80)?
+    let at: u64 = 2
+    let sof_at: u64 = 0
+    while at + 4 <= jpeg_bytes.len() {
+        assert jpeg_bytes[at] == 0xffu8
+        let marker = jpeg_bytes[at + 1]
+        if marker == 0xc0u8 || marker == 0xc2u8 {
+            sof_at = at
+            break
+        }
+        let seg_len = std.bytes.load_u16_be(jpeg_bytes.view_of(), at + 2).to_u64()
+        assert seg_len >= 2
+        at += 2 + seg_len
+    }
+    assert sof_at > 0
+    let bad_jpeg = jpeg_bytes.clone()
+    bad_jpeg[sof_at + 6] = 2u8
+    expect_decode_malformed(jpeg_bytes.view_of(), bad_jpeg.view_of(), caps)?
+    let jpeg_ok_src = image.image_source(jpeg_bytes.view_of(), caps)?
+    let _ = image.decode_source(jpeg_bytes.view_of(), move jpeg_ok_src, caps, .Fancy)?
+}
+test "GIF Plain Text Extension consumes a preceding Graphic Control Extension" {
+    // 1x1 GIF89a: header+LSD (13) + GCT (6) + GCE delay=10, transparent=0 (8) +
+    // Plain Text Extension 0x21 0x01, 12-byte grid + terminator (16) +
+    // Image Descriptor (10) + LZW min=2, 2 bytes [0x44, 0x01], term (5) + Trailer (1) = 59 bytes.
+    let raw: [u8; 59] = [
+        'G', 'I', 'F', '8', '9', 'a',
+        1, 0, 1, 0, 0x80, 0, 0,
+        0, 0, 0, 255, 0, 0,
+        0x21, 0xf9, 4, 0x01, 10, 0, 0, 0,
+        0x21, 0x01, 12, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0,
+        0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0,
+        2, 2, 0x44, 0x01, 0,
+        0x3b,
+    ]
+    let .Some(hdr) = image.probe(raw[0..59], image.Caps {}) else { assert false; return }
+    assert !hdr.has_alpha
+    let r = image.gif_open(raw[0..59], image.Caps {})?
+    let .Some(frame) = image.gif_next(raw[0..59], mut r)? else { assert false; return }
+    assert frame.delay_ms == 0 && r.frame.pixels[3] == 255u8
+}
+
+test "probe rejects animated WebP ANMF wrapping a VP8L alpha frame on an opaque VP8X canvas" {
+    let chunks = webp_vp8x(1u32, 1u32, 0x02u8)
+    chunks.push_bytes(webp_chunk(b"ANIM", b"\x00\x00\x00\x00\x00\x00"))
+    let frame: Vec<u8> = Vec.with_capacity_u8(32)
+    for _ in 0..16 { frame.push(0u8) }
+    // VP8L 1x1 with alpha_is_used bit (bit 28 -> 0x10 in byte 4) set.
+    let payload: Vec<u8> = [0x2fu8, 0x00u8, 0x00u8, 0x00u8, 0x10u8]
+    frame.push_bytes(webp_chunk(b"VP8L", payload))
+    chunks.push_bytes(webp_chunk(b"ANMF", frame))
+    let bad = riff(chunks)
+    assert image.probe(bad, image.Caps.default()) is .None
+
+    // Same frame on an alpha-enabled VP8X canvas (flags = 0x12) is accepted.
+    let chunks_ok = webp_vp8x(1u32, 1u32, 0x12u8)
+    chunks_ok.push_bytes(webp_chunk(b"ANIM", b"\x00\x00\x00\x00\x00\x00"))
+    chunks_ok.push_bytes(webp_chunk(b"ANMF", frame))
+    let ok = riff(chunks_ok)
+    assert image.probe(ok, image.Caps.default()) is .Some(h) && h.has_alpha
+}

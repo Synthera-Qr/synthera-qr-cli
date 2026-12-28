@@ -1,0 +1,320 @@
+namespace image
+
+/// A PNG header of `w x h` at `depth` bits in `color`, ready for the palette chunks under test.
+priv fn ppt_begin(mut out: Vec<u8>, w: u32, h: u32, depth: u8, color: u8) {
+    out.push_bytes(b"\x89PNG\x0d\x0a\x1a\x0a")
+    let ihdr: Vec<u8> = Vec.with_capacity_u8(13)
+    image.tests.put_be32(mut ihdr, w)
+    image.tests.put_be32(mut ihdr, h)
+    ihdr.push(depth)
+    ihdr.push(color)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    image.tests.chunk(mut out, b"IHDR", ihdr)
+}
+
+priv fn finish_png(mut out: Vec<u8>, idat: [u8]) {
+    image.tests.chunk(mut out, b"IDAT", idat)
+    image.tests.chunk(mut out, b"IEND", b"")
+}
+
+/// The decoder receives palette spans only after validating the entire prefix.
+test "PNG decode refuses misaligned oversize and unreachable PLTE and tRNS before writing a palette" {
+    assert png_plte_entries(3u8, 8u8, 903u64) is Option.None
+    assert png_plte_entries(3u8, 8u8, 900u64) is Option.None
+    assert png_plte_entries(3u8, 8u8, 8u64) is Option.None
+    assert png_plte_entries(3u8, 1u8, 9u64) is Option.None
+    assert png_plte_entries(3u8, 1u8, 6u64) is Option.Some(2u32)
+    assert !png_trns_len_ok(3u8, 300u64, Option.Some(256u32))
+    assert !png_trns_len_ok(3u8, 0u64, Option.Some(256u32))
+    assert !png_trns_len_ok(0u8, 0u64, Option.None)
+    assert !png_trns_len_ok(2u8, 2u64, Option.None)
+    assert png_trns_len_ok(0u8, 2u64, Option.None) && png_trns_len_ok(2u8, 6u64, Option.None)
+
+    let raw: Vec<u8> = image.tests.zlib_stored(b"\x00\x00")
+
+    // 257 entries: one past the 256 a palette buffer holds.
+    let over: Vec<u8> = Vec.filled(771u64, 7u8)
+    let bytes: Vec<u8> = Vec.with_capacity_u8(1024)
+    ppt_begin(mut bytes, 1, 1, 8, 3)
+    image.tests.chunk(mut bytes, b"PLTE", over.view_of())
+    finish_png(mut bytes, raw.view_of())
+    assert (try png_decode(bytes, Caps.default(), .Libpng)) is .Err(.Malformed)
+
+    // 4 bytes: not a whole number of RGB triples.
+    let misaligned: Vec<u8> = Vec.with_capacity_u8(128)
+    ppt_begin(mut misaligned, 1, 1, 8, 3)
+    image.tests.chunk(mut misaligned, b"PLTE", b"\x01\x02\x03\x04")
+    finish_png(mut misaligned, raw.view_of())
+    assert (try png_decode(misaligned, Caps.default(), .Libpng)) is .Err(.Malformed)
+
+    // Depth 1 addresses two colors: a third entry is unreachable, not merely wasteful.
+    let deep: Vec<u8> = Vec.with_capacity_u8(128)
+    ppt_begin(mut deep, 1, 1, 1, 3)
+    image.tests.chunk(mut deep, b"PLTE", b"\x01\x02\x03\x04\x05\x06\x07\x08\x09")
+    finish_png(mut deep, raw.view_of())
+    assert (try png_decode(deep, Caps.default(), .Libpng)) is .Err(.Malformed)
+
+    // 300 alpha values for a 256-entry palette: 44 values past the alpha buffer.
+    let alphas: Vec<u8> = Vec.filled(300u64, 1u8)
+    let full: Vec<u8> = Vec.filled(768u64, 9u8)
+    let wide: Vec<u8> = Vec.with_capacity_u8(2048)
+    ppt_begin(mut wide, 1, 1, 8, 3)
+    image.tests.chunk(mut wide, b"PLTE", full.view_of())
+    image.tests.chunk(mut wide, b"tRNS", alphas.view_of())
+    finish_png(mut wide, raw.view_of())
+    assert (try png_decode(wide, Caps.default(), .Libpng)) is .Err(.Malformed)
+
+    // A grayscale tRNS carries exactly one 16-bit sample.
+    let blank: Vec<u8> = Vec.with_capacity_u8(128)
+    ppt_begin(mut blank, 1, 1, 8, 0)
+    image.tests.chunk(mut blank, b"tRNS", b"")
+    finish_png(mut blank, raw.view_of())
+    assert (try png_decode(blank, Caps.default(), .Libpng)) is .Err(.Malformed)
+
+    // Indexed alpha before the palette it extends states a count it cannot know.
+    let early: Vec<u8> = Vec.with_capacity_u8(128)
+    ppt_begin(mut early, 1, 1, 8, 3)
+    image.tests.chunk(mut early, b"tRNS", b"\x64")
+    image.tests.chunk(mut early, b"PLTE", b"\x01\x02\x03\x0a\x14\x1e")
+    finish_png(mut early, raw.view_of())
+    assert (try png_decode(early, Caps.default(), .Libpng)) is .Err(.Malformed)
+
+    // Every refusal above narrows the rule; the bounded pair still decodes to its two values.
+    let good: Vec<u8> = Vec.with_capacity_u8(128)
+    ppt_begin(mut good, 1, 1, 8, 3)
+    image.tests.chunk(mut good, b"PLTE", b"\x01\x02\x03\x0a\x14\x1e")
+    image.tests.chunk(mut good, b"tRNS", b"\x64\xc8")
+    finish_png(mut good, image.tests.zlib_stored(b"\x00\x01"))
+    // IHDR, PLTE, tRNS, IDAT and IEND all count, even across the handoff.
+    assert (try png_decode(good, Caps { max_chunks: 4 }, .Libpng)) is .Err(.Malformed)
+    let decoded = png_decode(good, Caps { max_chunks: 5 }, .Libpng)?
+    assert std.bytes.eq(decoded.pixels, b"\x0a\x14\x1e\xc8")
+}
+
+/// `decode` probes first and `inspect` is that probe, so the public pair refuses the same bytes.
+test "PNG probe and decode refuse the same oversize palette chunks" {
+    let over: Vec<u8> = Vec.filled(903u64, 7u8)
+    let bytes: Vec<u8> = Vec.with_capacity_u8(1024)
+    ppt_begin(mut bytes, 1, 1, 8, 3)
+    image.tests.chunk(mut bytes, b"PLTE", over.view_of())
+    image.tests.chunk(mut bytes, b"IDAT", b"")
+    assert (try image.inspect(bytes, Caps.default())) is .Err(.Malformed)
+    assert (try image.decode(bytes, Caps.default())) is .Err(.Malformed)
+
+    let alphas: Vec<u8> = Vec.filled(300u64, 1u8)
+    let full: Vec<u8> = Vec.filled(768u64, 9u8)
+    let wide: Vec<u8> = Vec.with_capacity_u8(2048)
+    ppt_begin(mut wide, 1, 1, 8, 3)
+    image.tests.chunk(mut wide, b"PLTE", full.view_of())
+    image.tests.chunk(mut wide, b"tRNS", alphas.view_of())
+    image.tests.chunk(mut wide, b"IDAT", b"")
+    assert (try image.inspect(wide, Caps.default())) is .Err(.Malformed)
+}
+
+test "PNG conversion chooses when to match the transparency key" {
+    // The gray key 258 is distinct from 2 until reduced to a byte.
+    let gray: Vec<u8> = []
+    ppt_begin(mut gray, 2, 1, 16, 0)
+    image.tests.chunk(mut gray, b"tRNS", b"\x01\x02")
+    finish_png(mut gray, image.tests.zlib_stored(b"\x00\x00\x02\x01\x02"))
+    let standard = decode(gray, Caps.default())?
+    let pillow = png_decode(gray, Caps.default(), .Pillow)?
+    assert standard.pixels.view_of().eq([0u8, 0, 0, 255, 1, 1, 1, 0])
+    assert pillow.pixels.view_of().eq([2u8, 2, 2, 0, 255, 255, 255, 255])
+
+    // The key is the first pixel; its low bytes match the second pixel's high bytes.
+    let rgb: Vec<u8> = []
+    ppt_begin(mut rgb, 2, 1, 16, 2)
+    image.tests.chunk(mut rgb, b"tRNS", b"\x00\x12\x01\x34\x02\x56")
+    let rgb_row = b"\x00\x00\x12\x01\x34\x02\x56\x12\x00\x34\x00\x56\x00"
+    finish_png(mut rgb, image.tests.zlib_stored(rgb_row))
+    let direct = png_decode(rgb, Caps.default(), .Libpng)?
+    let converted = png_decode(rgb, Caps.default(), .Pillow)?
+    assert direct.pixels.view_of().eq([0u8, 1, 2, 0, 18, 52, 86, 255])
+    assert converted.pixels.view_of().eq([0u8, 1, 2, 255, 18, 52, 86, 0])
+
+    let packed: Vec<u8> = []
+    ppt_begin(mut packed, 1, 1, 2, 0)
+    image.tests.chunk(mut packed, b"tRNS", b"\x00\x01")
+    finish_png(mut packed, image.tests.zlib_stored(b"\x00\x40"))
+    let raw_key = decode(packed, Caps.default())?
+    let byte_key = png_decode(packed, Caps.default(), .Pillow)?
+    assert raw_key.pixels.view_of().eq([85u8, 85, 85, 0])
+    assert byte_key.pixels.view_of().eq([85u8, 85, 85, 255])
+}
+
+test "png_plte_entries rejects invalid indexed depths including shift bounds" {
+    for bad_depth in [0u8, 3u8, 5u8, 7u8, 16u8, 32u8, 64u8, 128u8, 255u8] {
+        assert png_plte_entries(3u8, bad_depth, 3u64) is Option.None
+    }
+    assert png_plte_entries(3u8, 1u8, 6u64) is Option.Some(2u32)
+    assert png_plte_entries(3u8, 2u8, 12u64) is Option.Some(4u32)
+    assert png_plte_entries(3u8, 2u8, 15u64) is Option.None
+    assert png_plte_entries(3u8, 4u8, 48u64) is Option.Some(16u32)
+    assert png_plte_entries(3u8, 4u8, 51u64) is Option.None
+    assert png_plte_entries(3u8, 8u8, 768u64) is Option.Some(256u32)
+    assert png_plte_entries(2u8, 16u8, 6u64) is Option.Some(2u32)
+}
+
+test "PngChunk.check_crc rejects out-of-range and wrapping chunk bounds" {
+    let data = b"12345678"
+    assert (try PngChunk { payload: 0, len: 0 }.check_crc(data)) is .Err(.Malformed)
+    assert (try PngChunk { payload: 3, len: 0 }.check_crc(data)) is .Err(.Malformed)
+    assert (try PngChunk { payload: std.u64.MAX, len: 0 }.check_crc(data)) is .Err(.Malformed)
+    assert (try PngChunk { payload: 4, len: std.u64.MAX }.check_crc(data)) is .Err(.Malformed)
+    assert (try PngChunk { payload: 4, len: 1 }.check_crc(data)) is .Err(.Malformed)
+    assert (try PngChunk { payload: 4, len: 0 }.check_crc(data)) is .Err(.Malformed)
+}
+
+test "png_decode_frame validates depth, channels, interlace, chunk spans, and chunk count" {
+    let good: Vec<u8> = []
+    ppt_begin(mut good, 1, 1, 8, 3)
+    image.tests.chunk(mut good, b"PLTE", b"\x01\x02\x03")
+    image.tests.chunk(mut good, b"tRNS", b"\x80")
+    let idat_at = good.len()
+    finish_png(mut good, image.tests.zlib_stored(b"\x00\x00"))
+    let idat_chunk = png_chunk(good.view_of(), idat_at)?
+    let plte_chunk = png_chunk(good.view_of(), 33)?
+    let trns_chunk = png_chunk(good.view_of(), 33 + 15)?
+    let base_hdr = Header { format: .Png, w: 1, h: 1, channels: 1, has_alpha: true }
+    let base_frame = PngFrame {
+        depth: 8, color: 3, interlace: 0,
+        palette: .Some(plte_chunk), transparency: .Some(trns_chunk),
+        idat: idat_chunk, chunks: 3,
+    }
+    let caps = Caps.default()
+    let ok = png_decode_frame(good.view_of(), base_hdr, base_frame, caps, .Libpng)?
+    assert ok.pixels.view_of().eq([1u8, 2, 3, 128])
+
+    assert (try png_decode_frame(good.view_of(), base_hdr, PngFrame { depth: 32, ..base_frame }, caps, .Libpng)) is .Err(.Unsupported)
+    assert (try png_decode_frame(good.view_of(), base_hdr, PngFrame { color: 7, ..base_frame }, caps, .Libpng)) is .Err(.Unsupported)
+    assert (try png_decode_frame(good.view_of(), base_hdr, PngFrame { interlace: 2, ..base_frame }, caps, .Libpng)) is .Err(.Malformed)
+    assert (try png_decode_frame(good.view_of(), Header { channels: 4, ..base_hdr }, base_frame, caps, .Libpng)) is .Err(.Malformed)
+    assert (try png_decode_frame(good.view_of(), Header { w: 0, ..base_hdr }, base_frame, caps, .Libpng)) is .Err(.Malformed)
+    assert (try png_decode_frame(good.view_of(), base_hdr, PngFrame { palette: .None, ..base_frame }, caps, .Libpng)) is .Err(.Malformed)
+    assert (try png_decode_frame(good.view_of(), base_hdr, PngFrame { palette: .Some(PngChunk { payload: plte_chunk.payload, len: 3000 }), ..base_frame }, caps, .Libpng)) is .Err(.Malformed)
+    assert (try png_decode_frame(good.view_of(), base_hdr, PngFrame { transparency: .Some(PngChunk { payload: 0, len: 1 }), ..base_frame }, caps, .Libpng)) is .Err(.Malformed)
+    assert (try png_decode_frame(good.view_of(), base_hdr, PngFrame { idat: PngChunk { payload: 0, len: 0 }, ..base_frame }, caps, .Libpng)) is .Err(.Malformed)
+    assert (try png_decode_frame(good.view_of(), base_hdr, PngFrame { idat: plte_chunk, ..base_frame }, caps, .Libpng)) is .Err(.Malformed)
+    assert (try png_decode_frame(good.view_of(), base_hdr, PngFrame { chunks: std.u64.MAX, ..base_frame }, caps, .Libpng)) is .Err(.Malformed)
+    assert (try png_decode_frame(good.view_of()[0..20], base_hdr, base_frame, caps, .Libpng)) is .Err(.Malformed)
+}
+
+test "png_finish_direct guards dimensions and raw byte length" {
+    let huge = Header { format: .Png, w: 0xffff_ffff, h: 0xffff_ffff, channels: 3, has_alpha: false }
+    assert (try png_finish_direct([], huge, true)) is .Err(.PixelLimit { .. })
+    let zero = Header { format: .Png, w: 0, h: 1, channels: 4, has_alpha: true }
+    assert (try png_finish_direct([], zero, false)) is .Err(.Malformed)
+    let rgba_hdr = Header { format: .Png, w: 2, h: 2, channels: 4, has_alpha: true }
+    assert (try png_finish_direct([], rgba_hdr, false)) is .Err(.Malformed)
+    let rgb_hdr = Header { format: .Png, w: 2, h: 2, channels: 3, has_alpha: false }
+    assert (try png_finish_direct([0u8; 4].to_vec(), rgb_hdr, true)) is .Err(.Malformed)
+
+    let one_rgb = png_finish_direct([0u8, 10, 20, 30].to_vec(), Header { format: .Png, w: 1, h: 1, channels: 3, has_alpha: false }, true)?
+    assert one_rgb.pixels.view_of().eq([10u8, 20, 30, 255])
+    let one_rgba = png_finish_direct([0u8, 10, 20, 30, 40].to_vec(), Header { format: .Png, w: 1, h: 1, channels: 4, has_alpha: true }, false)?
+    assert one_rgba.pixels.view_of().eq([10u8, 20, 30, 40])
+}
+
+test "opaque_pixels rejects trailing partial pixels and png_packed_sample enforces depth and bounds" {
+    assert opaque_pixels(b"")
+    for n in [1u64, 2, 3, 5, 31, 33, 35] {
+        let buf: Vec<u8> = Vec.filled(n, 255u8)
+        assert !opaque_pixels(buf.view_of())
+    }
+    for n in [4u64, 32, 36] {
+        let buf: Vec<u8> = Vec.filled(n, 255u8)
+        assert opaque_pixels(buf.view_of())
+    }
+    let tail_alpha: Vec<u8> = Vec.filled(36, 255u8)
+    tail_alpha[35] = 254u8
+    assert !opaque_pixels(tail_alpha.view_of())
+    let head_alpha: Vec<u8> = Vec.filled(36, 255u8)
+    head_alpha[3] = 254u8
+    assert !opaque_pixels(head_alpha.view_of())
+
+    assert png_packed_sample([0b1010_0101u8], 0, 1) == 1
+    assert png_packed_sample([0b1010_0101u8], 7, 1) == 1
+    assert png_packed_sample([0b1010_0101u8], 1, 2) == 2
+    assert png_packed_sample([0b1010_0101u8], 3, 2) == 1
+    assert png_packed_sample([0b1010_0101u8], 0, 4) == 10
+    assert png_packed_sample([0b1010_0101u8], 1, 4) == 5
+}
+
+test "opaque_pixels matches opaque_fast across lengths, chunk boundaries, and alignments" {
+    let all_ff: Vec<u8> = Vec.filled(8200, 255u8)
+    for n in 0..=260u64 {
+        let s = all_ff.view_of()[0..n]
+        assert opaque_pixels(s) == (n % 4 == 0)
+        assert opaque_pixels(s) == (n % 4 == 0 && opaque_fast(s))
+    }
+    for n in [4092u64, 4096, 4100, 4224, 4256, 4260, 8192, 8196] {
+        assert opaque_pixels(all_ff.view_of()[0..n])
+    }
+    for n in [4095u64, 4097, 4098, 4099, 4129, 4225, 4257, 8193] {
+        assert !opaque_pixels(all_ff.view_of()[0..n])
+    }
+
+    let buf256: Vec<u8> = Vec.filled(256, 255u8)
+    for off in 0..256u64 {
+        let expect_ok = off % 4 != 3
+        buf256[off] = 0u8
+        assert opaque_pixels(buf256.view_of()) == expect_ok
+        buf256[off] = 254u8
+        assert opaque_pixels(buf256.view_of()) == expect_ok
+        buf256[off] = 255u8
+        assert opaque_pixels(buf256.view_of())
+    }
+    for n in [4u64, 16, 32, 64, 128, 132, 256] {
+        let mid = (n / 8) * 4 + 3
+        for off in [3u64, mid, n - 1] {
+            buf256[off] = 254u8
+            assert !opaque_pixels(buf256.view_of()[0..n])
+            buf256[off] = 255u8
+        }
+    }
+
+    // 4096 + 128 + 32 + 4 = 4260 bytes: exercises all four loop tiers with zero RGB channels.
+    let big: Vec<u8> = Vec.with_capacity_u8(4260)
+    for _ in 0..1065u64 {
+        big.push(0u8)
+        big.push(0u8)
+        big.push(0u8)
+        big.push(255u8)
+    }
+    assert opaque_pixels(big.view_of())
+    for off in [3u64, 2047, 4095, 4099, 4127, 4159, 4191, 4223, 4227, 4255, 4259] {
+        big[off] = 0u8
+        assert !opaque_pixels(big.view_of())
+        big[off] = 254u8
+        assert !opaque_pixels(big.view_of())
+        big[off] = 255u8
+    }
+    assert opaque_pixels(big.view_of())
+
+    // Unaligned sub-slices spanning the 4096-byte, 128-byte, and 4-byte tiers.
+    let raw: Vec<u8> = Vec.filled(4264, 255u8)
+    for shift in [1u64, 2, 3, 4, 7, 15, 16, 31] {
+        let span = 4228u64
+        assert opaque_pixels(raw.view_of()[shift..shift + span])
+        for off in [3u64, 4095, 4223, 4227] {
+            raw[shift + off] = 254u8
+            assert !opaque_pixels(raw.view_of()[shift..shift + span])
+            raw[shift + off] = 255u8
+        }
+        raw[shift + 2] = 0u8
+        assert opaque_pixels(raw.view_of()[shift..shift + span])
+        raw[shift + 2] = 255u8
+    }
+}
+
+test "png_plte_entries rejects disallowed PNG color types" {
+    for bad in [0u8, 1u8, 4u8, 5u8, 7u8, 255u8] {
+        assert png_plte_entries(bad, 8u8, 3u64) is Option.None
+    }
+    assert png_plte_entries(2u8, 8u8, 6u64) is Option.Some(2u32)
+    assert png_plte_entries(3u8, 8u8, 6u64) is Option.Some(2u32)
+    assert png_plte_entries(6u8, 8u8, 6u64) is Option.Some(2u32)
+}

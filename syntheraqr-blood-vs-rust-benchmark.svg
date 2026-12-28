@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1180" viewBox="0 0 1600 1180" role="img" aria-label="SyntheraQR Blood vs Rust benchmark">
+<defs>
+  <style>
+    .t { font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif; fill: #e8eefc; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, Liberation Mono, monospace; }
+    .muted { fill: #9fb0d0; }
+    .accent { fill: #7dd3fc; }
+  </style>
+  <linearGradient id="bgG" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#0b1224"/>
+    <stop offset="50%" stop-color="#090f1f"/>
+    <stop offset="100%" stop-color="#120f24"/>
+  </linearGradient>
+  <linearGradient id="bloodG" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#2dd4bf"/><stop offset="100%" stop-color="#86efac"/>
+  </linearGradient>
+  <linearGradient id="rustG" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#fb7185"/><stop offset="100%" stop-color="#fbbf24"/>
+  </linearGradient>
+  <filter id="glow" x="-5%" y="-20%" width="110%" height="160%">
+    <feGaussianBlur stdDeviation="4" result="blur"/>
+    <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+  </filter>
+  <pattern id="dots" x="0" y="0" width="22" height="22" patternUnits="userSpaceOnUse">
+    <circle cx="1" cy="1" r="1" fill="#1a2540"/>
+  </pattern>
+</defs>
+<rect width="100%" height="100%" fill="url(#bgG)"/>
+<rect width="100%" height="100%" fill="url(#dots)" opacity="0.55"/>
+<!-- decorative blobs -->
+<circle cx="1320" cy="120" r="180" fill="#22d3ee" opacity="0.06"/>
+<circle cx="260" cy="980" r="220" fill="#a78bfa" opacity="0.06"/>
+<circle cx="1180" cy="980" r="180" fill="#fb7185" opacity="0.05"/>
+
+<!-- main frame -->
+<rect x="28" y="28" width="1544" height="1124" rx="24" fill="#0f172a" fill-opacity="0.88" stroke="#2a365a" stroke-width="1.5"/>
+<rect x="28" y="28" width="1544" height="120" rx="24" fill="#111c34" fill-opacity="0.75"/>
+<rect x="28" y="124" width="1544" height="24" fill="#111c34" fill-opacity="0.75"/>
+
+<!-- header -->
+<text class="t" x="60" y="78" font-size="40" font-weight="800">SyntheraQR <tspan fill="#5eead4">Blood</tspan> vs <tspan fill="#fb7185">Rust</tspan> benchmark</text>
+<text class="t muted" x="60" y="108" font-size="16">End-to-end CLI wall time • 30 measured runs/case + 3 warmup runs • same machine • same commands • <tspan fill="#7dd3fc">lower is better</tspan></text>
+<rect x="1215" y="52" width="325" height="42" rx="10" fill="#1a1030" stroke="#7c3aed" opacity="0.95"/>
+<text class="t mono" x="1232" y="78" font-size="14" fill="#d8b4fe">STATUS: Rust/Blood port under development</text>
+
+<rect x="60" y="185" width="440" height="610" rx="16" fill="#0b1328" stroke="#24314f"/>
+<text class="t" x="82" y="221" font-size="20" font-weight="700">Test setup (nerdy)</text>
+<text class="t muted" x="82" y="253" font-size="12">Host</text>
+<text class="t mono" x="82" y="271" font-size="12">Linux 7.1.6-arch1-1 x86_64 GNU/Linux</text>
+<text class="t muted" x="82" y="297" font-size="12">Metric</text>
+<text class="t mono" x="82" y="315" font-size="12">End-to-end process wall time (ms)</text>
+<text class="t muted" x="82" y="341" font-size="12">Runs</text>
+<text class="t mono" x="82" y="359" font-size="12">30 samples per case (+3 warmup), sequential</text>
+<text class="t muted" x="82" y="385" font-size="12">Output flags</text>
+<text class="t mono" x="82" y="403" font-size="12">--no-show (no terminal preview render path)</text>
+<text class="t muted" x="82" y="429" font-size="12">Payload</text>
+<text class="t mono" x="82" y="447" font-size="12">"https://example.com"</text>
+<text class="t muted" x="82" y="473" font-size="12">Date context</text>
+<text class="t mono" x="82" y="491" font-size="12">Local benchmark run (Dec 2026 env)</text>
+<text class="t" x="82" y="525" font-size="15" font-weight="700" fill="#7dd3fc">Commands</text>
+<text class="t mono muted" x="82" y="549" font-size="11"><tspan fill="#a78bfa">PNG:</tspan> &lt;bin&gt; "https://example.com" -o /tmp/&lt;bin&gt;-bench.png --no-show</text>
+<text class="t mono muted" x="82" y="577" font-size="11"><tspan fill="#a78bfa">SVG:</tspan> &lt;bin&gt; "https://example.com" -o /tmp/&lt;bin&gt;-bench.svg --no-show</text>
+<text class="t mono muted" x="82" y="605" font-size="11"><tspan fill="#a78bfa">DEC:</tspan> &lt;bin&gt; decode /tmp/&lt;bin&gt;-bench.png</text>
+<line x1="82" y1="605" x2="478" y2="605" stroke="#24314f"/>
+<text class="t" x="82" y="633" font-size="16" font-weight="700">Binaries</text>
+<text class="t mono" x="82" y="659" font-size="12" fill="#5eead4">Blood build</text>
+<text class="t mono muted" x="82" y="677" font-size="11">./syntheraqr  •  2.3M</text>
+<text class="t mono muted" x="82" y="693" font-size="10">sha256 35a49daa…05ab55</text>
+<text class="t mono" x="82" y="715" font-size="12" fill="#fb7185">Rust release</text>
+<text class="t mono muted" x="82" y="733" font-size="11">syntheraqr-linux-x86_64 (v0.2.0)  •  5.1M</text>
+<text class="t mono muted" x="82" y="749" font-size="10">sha256 a9dab0ac…f9fe7</text>
+<rect x="530" y="230" width="990" height="620" rx="16" fill="#0b1328" stroke="#24314f"/>
+<text class="t" x="554" y="265" font-size="22" font-weight="700">Results (median bars, mean tick, std in labels)</text>
+<rect x="1060" y="248" width="14" height="14" rx="3" fill="url(#bloodG)"/>
+<text class="t" x="1080" y="260" font-size="13">Blood (local build)</text>
+<rect x="1230" y="248" width="14" height="14" rx="3" fill="url(#rustG)"/>
+<text class="t" x="1250" y="260" font-size="13">Rust v0.2.0 release</text>
+<line x1="560.0" y1="290" x2="560.0" y2="800" stroke="#24314f" stroke-dasharray="4 7"/>
+<text class="t mono muted" x="560.0" y="282" font-size="12" text-anchor="middle">0 ms</text>
+<line x1="740.0" y1="290" x2="740.0" y2="800" stroke="#24314f" stroke-dasharray="4 7"/>
+<text class="t mono muted" x="740.0" y="282" font-size="12" text-anchor="middle">152 ms</text>
+<line x1="920.0" y1="290" x2="920.0" y2="800" stroke="#24314f" stroke-dasharray="4 7"/>
+<text class="t mono muted" x="920.0" y="282" font-size="12" text-anchor="middle">304 ms</text>
+<line x1="1100.0" y1="290" x2="1100.0" y2="800" stroke="#24314f" stroke-dasharray="4 7"/>
+<text class="t mono muted" x="1100.0" y="282" font-size="12" text-anchor="middle">456 ms</text>
+<line x1="1280.0" y1="290" x2="1280.0" y2="800" stroke="#24314f" stroke-dasharray="4 7"/>
+<text class="t mono muted" x="1280.0" y="282" font-size="12" text-anchor="middle">608 ms</text>
+<line x1="1460.0" y1="290" x2="1460.0" y2="800" stroke="#24314f" stroke-dasharray="4 7"/>
+<text class="t mono muted" x="1460.0" y="282" font-size="12" text-anchor="middle">760 ms</text>
+<text class="t" x="554" y="312" font-size="22" font-weight="700">PNG generate</text>
+<text class="t mono muted" x="554" y="336" font-size="11">Blood  median  631.65 ms   mean  641.50 ms   std  73.84 ms   n=30</text>
+<text class="t mono muted" x="554" y="354" font-size="11">Rust   median  621.00 ms   mean  652.03 ms   std 111.98 ms   n=30</text>
+<text class="t mono" x="554" y="374" font-size="12" fill="#fb7185">▲ Rust 1.7% faster (median)</text>
+<rect x="560" y="390" width="748.0" height="30" rx="7" fill="url(#bloodG)" filter="url(#glow)" opacity="0.95"/>
+<text class="t mono" x="1318.0" y="410" font-size="12">631.65 ms</text>
+<line x1="1319.7" y1="386" x2="1319.7" y2="424" stroke="#ffffff" stroke-width="2" opacity="0.75"/>
+<text class="t mono muted" x="1323.7" y="383" font-size="9">mean</text>
+<rect x="560" y="426" width="735.4" height="30" rx="7" fill="url(#rustG)" filter="url(#glow)" opacity="0.95"/>
+<text class="t mono" x="1305.4" y="446" font-size="12">621.00 ms</text>
+<line x1="1332.1" y1="422" x2="1332.1" y2="460" stroke="#ffffff" stroke-width="2" opacity="0.75"/>
+<text class="t" x="554" y="482" font-size="22" font-weight="700">SVG generate</text>
+<text class="t mono muted" x="554" y="506" font-size="11">Blood  median  582.60 ms   mean  593.88 ms   std  44.02 ms   n=30</text>
+<text class="t mono muted" x="554" y="524" font-size="11">Rust   median  708.80 ms   mean  726.62 ms   std  82.36 ms   n=30</text>
+<text class="t mono" x="554" y="544" font-size="12" fill="#5eead4">▲ Blood 17.8% faster (median)</text>
+<rect x="560" y="560" width="689.9" height="30" rx="7" fill="url(#bloodG)" filter="url(#glow)" opacity="0.95"/>
+<text class="t mono" x="1259.9" y="580" font-size="12">582.60 ms</text>
+<line x1="1263.3" y1="556" x2="1263.3" y2="594" stroke="#ffffff" stroke-width="2" opacity="0.75"/>
+<text class="t mono muted" x="1267.3" y="553" font-size="9">mean</text>
+<rect x="560" y="596" width="839.4" height="30" rx="7" fill="url(#rustG)" filter="url(#glow)" opacity="0.95"/>
+<text class="t mono" x="1409.4" y="616" font-size="12">708.80 ms</text>
+<line x1="1420.5" y1="592" x2="1420.5" y2="630" stroke="#ffffff" stroke-width="2" opacity="0.75"/>
+<text class="t" x="554" y="652" font-size="22" font-weight="700">Decode PNG</text>
+<text class="t mono muted" x="554" y="676" font-size="11">Blood  median    2.54 ms   mean    2.60 ms   std   0.19 ms   n=30</text>
+<text class="t mono muted" x="554" y="694" font-size="11">Rust   median    9.69 ms   mean   10.23 ms   std   0.93 ms   n=30</text>
+<text class="t mono" x="554" y="714" font-size="12" fill="#5eead4">▲ Blood 73.8% faster (median)</text>
+<rect x="560" y="730" width="3.0" height="30" rx="7" fill="url(#bloodG)" filter="url(#glow)" opacity="0.95"/>
+<text class="t mono" x="573.0" y="750" font-size="12">2.54 ms</text>
+<line x1="563.1" y1="726" x2="563.1" y2="764" stroke="#ffffff" stroke-width="2" opacity="0.75"/>
+<text class="t mono muted" x="567.1" y="723" font-size="9">mean</text>
+<rect x="560" y="766" width="11.5" height="30" rx="7" fill="url(#rustG)" filter="url(#glow)" opacity="0.95"/>
+<text class="t mono" x="581.5" y="786" font-size="12">9.69 ms</text>
+<line x1="572.1" y1="762" x2="572.1" y2="800" stroke="#ffffff" stroke-width="2" opacity="0.75"/>
+<rect x="60" y="835" width="1480" height="285" rx="16" fill="#0b1328" stroke="#24314f"/>
+<text class="t" x="84" y="873" font-size="22" font-weight="700">Build / code footprint (real numbers) + dev status</text>
+<text class="t mono" x="84" y="901" font-size="14" fill="#fda4af">Rust port/baseline note: Blood port is under active development (parity/work-in-progress). Rust v0.2.0 is the stable baseline used for this comparison.</text>
+<text class="t" x="84" y="937" font-size="16" font-weight="700" fill="#fb7185">Rust (syntheraqr v0.2.0 source repo)</text>
+<text class="t mono muted" x="84" y="965" font-size="12">• Core source (src + tests + Cargo.toml): 1,457 LOC</text>
+<text class="t mono muted" x="84" y="989" font-size="12">• Tracked repo total (all tracked files): 7,569 LOC</text>
+<text class="t mono muted" x="84" y="1013" font-size="12">• Runtime: native Rust binary (release artifact tested: 5.1M)</text>
+<text class="t mono muted" x="84" y="1037" font-size="12">• Scope: full CLI incl. update/completions/decoder path in mature codebase</text>
+<text class="t" x="820" y="937" font-size="16" font-weight="700" fill="#5eead4">Blood port (this workspace build)</text>
+<text class="t mono muted" x="820" y="965" font-size="12">• Blood app source (src_blood/*.blood): 1,312 LOC</text>
+<text class="t mono muted" x="820" y="989" font-size="12">• C FFI/shims (qrcodegen + quirc + term helpers): 4,613 LOC</text>
+<text class="t mono muted" x="820" y="1013" font-size="12">• Vendored Blood deps for local build (image + verify): 72,124 LOC</text>
+<text class="t mono muted" x="820" y="1037" font-size="12">• Total Blood build workspace footprint: ~78,078 LOC (≈78k)</text>
+<text class="t mono muted" x="820" y="1061" font-size="12">• Runtime: native Blood-built binary (2.3M) + C FFI linkage</text>
+<text class="t mono muted" x="820" y="1085" font-size="12">• Scope: core generate/decode/preview/SVG ported; update/completions still WIP</text>
+<text class="t mono muted" x="84" y="1100" font-size="11">Caveats: CLI end-to-end benchmark includes process startup and I/O; PNG generation shows higher variance (std dev). Results are from one Linux x86_64 machine/run; rerun to confirm on your hardware.</text>
+</svg>

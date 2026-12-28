@@ -1,0 +1,274 @@
+namespace image.tests
+
+priv fn qoi_push_be32(mut out: Vec<u8>, x: u32) {
+    out.push((x >> 24).to_u8())
+    out.push((x >> 16).to_u8())
+    out.push((x >> 8).to_u8())
+    out.push(x.to_u8())
+}
+
+pub fn qoi_file(w: u32, h: u32, channels: u8, colorspace: u8, chunks: [u8]) -> Vec<u8> {
+    let out = qoi_open(w, h, channels, colorspace, chunks)
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01")
+    out
+}
+
+pub fn qoi_open(w: u32, h: u32, channels: u8, colorspace: u8, chunks: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(14 + chunks.len())
+    out.push_bytes(b"qoif")
+    qoi_push_be32(mut out, w)
+    qoi_push_be32(mut out, h)
+    out.push(channels)
+    out.push(colorspace)
+    out.push_bytes(chunks)
+    out
+}
+
+pub fn qoi_result(bytes: [u8], caps: image.Caps) -> Result<image.Image, image.Error> {
+    try { .Ok(image.decode(bytes, caps)?) } catch { err => .Err(err) }
+}
+
+pub fn qoi_probe_result(bytes: [u8], caps: image.Caps) -> Result<image.Header, image.Error> {
+    try { .Ok(image.qoi_header(bytes, caps)?) } catch { err => .Err(err) }
+}
+
+pub fn qoi_encode_result(source: image.Image) -> Result<Vec<u8>, image.Error> {
+    try { .Ok(image.qoi_encode(source)?) } catch { err => .Err(err) }
+}
+
+priv fn qoi_gradient(w: u32, h: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            pixels.push((x * 15).to_u8())
+            pixels.push((y * 19).to_u8())
+            pixels.push(((x + y) * 7).to_u8())
+            pixels.push(if (x + y) % 5 == 0 { 40 } else { 255 })
+        }
+    }
+    pixels
+}
+
+test "qoi decodes every opcode into rgba" {
+    let bytes = qoi_file(8, 2, 4, 0, [
+        0x7a,
+        0xa1, 0x87,
+        0xfe, 10, 20, 30,
+        0x09,
+        0xc0,
+        0xc3,
+        0xff, 10, 20, 30, 128,
+        0x14,
+        0xfe, 255, 0, 0,
+        0xc0,
+        0xc2,
+    ])
+    let header = image.inspect(bytes, image.Caps.default())?
+    assert header.format == .Qoi && header.w == 8 && header.h == 2
+    assert header.channels == 4 && header.has_alpha
+    let expected = [
+        1u8, 0, 0, 255, 2, 1, 0, 255, 10, 20, 30, 255, 10, 20, 30, 255,
+        10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255,
+        10, 20, 30, 255, 10, 20, 30, 128, 10, 20, 30, 128, 255, 0, 0, 128,
+        255, 0, 0, 128, 255, 0, 0, 128, 255, 0, 0, 128, 255, 0, 0, 128,
+    ]
+    assert std.bytes.eq(image.decode(bytes, image.Caps.default())?.pixels, expected)
+}
+
+test "qoi decodes three channels as opaque rgba in both colorspaces" {
+    let chunks: [u8; 8] = [0xfe, 1, 2, 3, 0xfe, 4, 5, 6]
+    let srgb = qoi_file(2, 1, 3, 0, chunks)
+    let linear = qoi_file(2, 1, 3, 1, chunks)
+    let expected = [1u8, 2, 3, 255, 4, 5, 6, 255]
+    let header = image.inspect(srgb, image.Caps.default())?
+    assert header.channels == 3 && !header.has_alpha
+    assert std.bytes.eq(image.decode(srgb, image.Caps.default())?.pixels, expected)
+    assert std.bytes.eq(image.decode(linear, image.Caps.default())?.pixels, expected)
+}
+
+test "qoi decodes four channels in linear colorspace" {
+    let bytes = qoi_file(1, 1, 4, 1, [0xfe, 9, 8, 7])
+    assert std.bytes.eq(image.decode(bytes, image.Caps.default())?.pixels, [9u8, 8, 7, 255])
+}
+
+test "qoi index starts as sixty-four transparent black pixels" {
+    let four = qoi_file(1, 1, 4, 0, [0x3f])
+    assert std.bytes.eq(image.decode(four, image.Caps.default())?.pixels, [0u8, 0, 0, 0])
+    let three = qoi_file(1, 1, 3, 0, [0x3f])
+    assert std.bytes.eq(image.decode(three, image.Caps.default())?.pixels, [0u8, 0, 0, 255])
+}
+
+test "qoi decodes a full sixty-two pixel run and rejects one past the end" {
+    let bytes = qoi_file(1, 63, 4, 0, [0xfd, 0xfe, 1, 2, 3])
+    let decoded = image.decode(bytes, image.Caps.default())?
+    assert decoded.pixels.len() == 63 * 4
+    assert decoded.pixels[0] == 0 && decoded.pixels[3] == 255
+    assert decoded.pixels[248] == 1 && decoded.pixels[251] == 255
+    assert qoi_result(qoi_file(1, 10, 4, 0, [0xfd]), image.Caps.default()) is .Err(.Malformed)
+}
+
+test "qoi re-encodes a pillow reference file byte for byte" {
+    let reference: [u8; 71] = [
+        113, 111, 105, 102, 0, 0, 0, 4, 0, 0, 0, 4, 4, 0, 254, 10, 20, 30, 162, 121,
+        193, 254, 200, 100, 50, 255, 200, 100, 50, 128, 9, 255, 10, 20, 30, 0, 254, 0,
+        255, 0, 94, 255, 5, 6, 7, 255, 192, 255, 250, 250, 250, 1, 192, 255, 1, 2, 3,
+        4, 255, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1,
+    ]
+    let expected = [
+        10u8, 20, 30, 255, 11, 22, 33, 255, 11, 22, 33, 255, 11, 22, 33, 255,
+        200, 100, 50, 255, 200, 100, 50, 128, 10, 20, 30, 255, 10, 20, 30, 0,
+        0, 255, 0, 0, 255, 0, 0, 0, 5, 6, 7, 255, 5, 6, 7, 255,
+        250, 250, 250, 1, 250, 250, 250, 1, 1, 2, 3, 4, 0, 0, 0, 1,
+    ]
+    let decoded = image.decode(reference, image.Caps.default())?
+    assert std.bytes.eq(decoded.pixels, expected)
+    let reencoded = image.qoi_encode(decoded)?
+    assert std.bytes.eq(reencoded, reference)
+}
+
+test "qoi encoder writes the reference chunk choices" {
+    let pixels: Vec<u8> = [0, 0, 0, 255, 1, 0, 0, 255, 1, 0, 0, 255]
+    let encoded = image.qoi_encode(image.Image { w: 1, h: 3, pixels })?
+    let expected: [u8; 25] = [
+        113, 111, 105, 102, 0, 0, 0, 1, 0, 0, 0, 3, 4, 0, 192, 122, 192, 0, 0, 0, 0, 0, 0, 0, 1,
+    ]
+    assert std.bytes.eq(encoded, expected)
+}
+
+test "qoi encode keeps colors hidden behind zero alpha" {
+    let pixels: Vec<u8> = [255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0]
+    let encoded = image.qoi_encode(image.Image { w: 2, h: 2, pixels })?
+    let header = image.inspect(encoded, image.Caps.default())?
+    assert header.channels == 4 && header.has_alpha
+    let back = image.decode(encoded, image.Caps.default())?
+    assert std.bytes.eq(back.pixels, [255u8, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0])
+}
+
+test "qoi round-trips a gradient through encode and decode" {
+    let w: u32 = 17
+    let h: u32 = 13
+    let source = image.Image { w, h, pixels: qoi_gradient(w, h) }
+    let expected = qoi_gradient(w, h)
+    let encoded = image.qoi_encode(source)?
+    let decoded = image.decode(encoded, image.Caps.default())?
+    assert decoded.w == w && decoded.h == h
+    assert std.bytes.eq(decoded.pixels, expected)
+}
+
+test "qoi rejects malformed headers and streams" {
+    let caps = image.Caps.default()
+    assert qoi_result(qoi_file(0, 1, 4, 0, []), caps) is .Err(.Malformed)
+    assert qoi_result(qoi_file(1, 0, 4, 0, []), caps) is .Err(.Malformed)
+    assert qoi_result(qoi_file(1, 1, 2, 0, []), caps) is .Err(.Malformed)
+    assert qoi_result(qoi_file(1, 1, 5, 0, []), caps) is .Err(.Malformed)
+    assert qoi_result(qoi_file(1, 1, 4, 2, []), caps) is .Err(.Malformed)
+    assert qoi_result(qoi_open(1, 1, 4, 0, [0xfe, 1, 2, 3]), caps) is .Err(.Malformed)
+    assert qoi_result(qoi_file(1, 1, 4, 0, []), caps) is .Err(.Malformed)
+    assert qoi_result(qoi_file(1, 1, 4, 0, [0xfe, 1, 2]), caps) is .Err(.Malformed)
+    assert qoi_result(qoi_file(1, 1, 4, 0, [0x8f]), caps) is .Err(.Malformed)
+    assert qoi_result(qoi_file(1, 1, 4, 0, [0xfe, 1, 2, 3, 0xfe, 4, 5, 6]), caps) is .Err(.Malformed)
+    assert qoi_result(qoi_file(1, 1, 4, 0, [0xfe, 1, 2, 3, 0xc0]), caps) is .Err(.Malformed)
+    let bad_magic = qoi_file(1, 1, 4, 0, [0xfe, 1, 2, 3])
+    bad_magic[0] = 'x'
+    assert qoi_probe_result(bad_magic, caps) is .Err(.Malformed)
+    let bad_marker = qoi_file(1, 1, 4, 0, [0xfe, 1, 2, 3])
+    bad_marker[bad_marker.len() - 1] = 2
+    assert qoi_result(bad_marker, caps) is .Err(.Malformed)
+}
+
+test "qoi rejects every truncation of a valid file" {
+    let full = qoi_file(3, 2, 4, 0, [0xfe, 1, 2, 3, 0x7a, 0xc0, 0xc1, 0xff, 9, 8, 7, 6])
+    let caps = image.Caps.default()
+    for n in 4..full.len() {
+        assert qoi_result(full.view_of()[0..n], caps) is .Err(.Malformed)
+    }
+    assert qoi_result(full, caps) is .Ok(_)
+}
+
+test "qoi enforces caps and the hard pixel ceiling before allocating" {
+    let over_default = qoi_file(10_000, 10_000, 4, 0, [])
+    assert qoi_result(over_default, image.Caps.default()) is .Err(.PixelLimit { .. })
+    let roomy = image.Caps { max_pixels: 1_000_000_000 }
+    let over_hard = qoi_file(10_000, 10_000, 4, 0, [])
+    assert qoi_result(over_hard, roomy) is .Err(.PixelLimit { .. })
+}
+
+test "qoi encoder rejects empty and short sources" {
+    let empty: Vec<u8> = []
+    assert qoi_encode_result(image.Image { w: 0, h: 1, pixels: empty }) is .Err(.Unsupported)
+    let short: Vec<u8> = [1, 2, 3]
+    assert qoi_encode_result(image.Image { w: 1, h: 1, pixels: short }) is .Err(.Malformed)
+    assert qoi_encode_result(image.Image { w: 1, h: 1, pixels: [1, 2, 3, 4, 5] }) is .Err(.Malformed)
+    let huge: Vec<u8> = []
+    assert qoi_encode_result(image.Image { w: 10_000, h: 10_000, pixels: huge }) is .Err(.PixelLimit { .. })
+}
+
+test "qoi decodes a reference three-channel luma stream" {
+    let reference: [u8; 26] = [
+        113, 111, 105, 102, 0, 0, 0, 2, 0, 0, 0, 1, 3, 1, 162, 121, 163, 136, 0, 0, 0, 0, 0, 0, 0, 1,
+    ]
+    assert std.bytes.eq(image.decode(reference, image.Caps.default())?.pixels, [1u8, 2, 3, 255, 4, 5, 6, 255])
+}
+
+test "qoi never traps on mutated chunk streams" {
+    let caps = image.Caps.default()
+    let bytes = qoi_file(3, 2, 4, 0, [0xfe, 1, 2, 3, 0x7a, 0xc0, 0xc1, 0xff, 9, 8, 7, 6])
+    let decoded: u32 = 0u32
+    for pos in 0u64..12u64 {
+        let orig: u8 = bytes[14u64 + pos]
+        for val in 0u64..256u64 {
+            bytes[14u64 + pos] = val.to_u8()
+            match qoi_result(bytes, caps) {
+                .Ok(frame) => {
+                    if frame.pixels.len() != 24u64 {
+                        std.test.fail_msg("qoi pos=${pos} val=${val} pixels_len=${frame.pixels.len()}")
+                    }
+                    decoded += 1u32
+                },
+                .Err(.Malformed) => {},
+                .Err(_) => std.test.fail_msg("qoi pos=${pos} val=${val} unexpected error"),
+            }
+        }
+        bytes[14u64 + pos] = orig
+    }
+    // 12 of the 3,072 cases restore the original byte; require real mutated decodes and rejections.
+    assert decoded > 12u32 && decoded < 3072u32
+}
+
+test "qoi encodes transparent black as the zero index entry" {
+    let pixels: Vec<u8> = [0, 0, 0, 0]
+    let encoded = image.qoi_encode(image.Image { w: 1, h: 1, pixels })?
+    assert encoded.len() == 23 && encoded[14] == 0
+    assert std.bytes.eq(image.decode(encoded, image.Caps.default())?.pixels, [0u8, 0, 0, 0])
+}
+
+/// Drive every DIFF and LUMA delta across wraparound boundaries. The
+/// cache and the scalar expected bytes are independent of the lane layout.
+test "qoi packed deltas wrap each channel independently" {
+    let chunks: Vec<u8> = [0xff, 255, 0, 1, 31]
+    let expected: Vec<u8> = [255, 0, 1, 31]
+    let r: u8 = 255
+    let g: u8 = 0
+    let b: u8 = 1
+    for code in 0..64u32 {
+        chunks.push((0x40 | code).to_u8())
+        r = r.wrapping_add((code >> 4).to_u8()).wrapping_sub(2)
+        g = g.wrapping_add(((code >> 2) & 3).to_u8()).wrapping_sub(2)
+        b = b.wrapping_add((code & 3).to_u8()).wrapping_sub(2)
+        expected.push_bytes([r, g, b, 31u8])
+    }
+    for code in 0..16384u32 {
+        chunks.push((0x80 | (code >> 8)).to_u8())
+        chunks.push(code.to_u8())
+        let dg = (code >> 8).to_u8().wrapping_sub(32)
+        r = r.wrapping_add(dg).wrapping_add(((code >> 4) & 15).to_u8()).wrapping_sub(8)
+        g = g.wrapping_add(dg)
+        b = b.wrapping_add(dg).wrapping_add((code & 15).to_u8()).wrapping_sub(8)
+        expected.push_bytes([r, g, b, 31u8])
+    }
+    let bytes = qoi_file(16449, 1, 4, 0, chunks)
+    let decoded = image.decode(bytes, image.Caps.default())?
+    assert std.bytes.eq(decoded.pixels, expected)
+    let encoded = image.qoi_encode(decoded)?
+    assert std.bytes.eq(image.decode(encoded, image.Caps.default())?.pixels, expected)
+}

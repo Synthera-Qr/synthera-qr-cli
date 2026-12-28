@@ -1,0 +1,36 @@
+namespace image.tests
+
+test "binary PPM never treats a leading sample as whitespace or a comment" {
+    let data: [u8] = b"P6\n# alpha dropped\n2 1\n255\n #\n\xff\x00\x80"
+    let header = image.inspect(data, image.Caps.default())?
+    assert header.format == .Ppm && header.channels == 3 && !header.has_alpha
+    let frame = image.decode(data, image.Caps.default())?
+    assert frame.pixels == [32u8, 35, 10, 255, 255, 0, 128, 255]
+    assert std.bytes.eq(image.ppm_encode(frame)?, b"P6\n2 1\n255\n #\n\xff\x00\x80")
+}
+
+test "PPM supports plain comments and two byte network order samples" {
+    let plain = image.decode(b"P3\n2\t1\n10\n0 1 # inline\n3 5 9 10", image.Caps.default())?
+    assert plain.pixels == [0u8, 26, 76, 255, 128, 230, 255, 255]
+    let rgb16 = image.decode(b"P6\n1 1\n65535\n\x00\x01\x80\x00\xff\xff", image.Caps.default())?
+    assert rgb16.pixels == [0u8, 128, 255, 255]
+}
+
+test "PPM rejects oversized dimensions, incomplete triples and invalid samples" {
+    let caps = image.Caps { max_pixels: 12 }
+    let result = try image.decode(b"P6 4 4 255\n", caps)
+    assert result is .Err(.PixelLimit { w: 4, h: 4 })
+    let malformed: Vec<Vec<u8>> = [b"P6 1 1 255\nab", b"P6 1 1 256\nabcde", b"P6 1 1 0\nabc", b"P3 1 1 7 0 7 8", b"P6 4294967296 2 255\n"]
+    for data in malformed {
+        assert (try image.decode(data, caps)) is .Err(.Malformed)
+    }
+}
+
+test "PPM allows comments directly after magic and maxval before the single delimiter" {
+    let bin = image.decode(b"P6#magic\n1 1 255#max\n\x10\x20\x30", image.Caps.default())?
+    assert bin.pixels == [16u8, 32, 48, 255]
+    let plain = image.decode(b"P3#magic\n1 1 255#max\n1 2 3", image.Caps.default())?
+    assert plain.pixels == [1u8, 2, 3, 255]
+    assert (try image.decode(b"P6 1 1 255#no-delim", image.Caps.default())) is .Err(.Malformed)
+    assert (try image.decode(b"P6#c1\n1 1 255#c2\n\x01\x02\x03", image.Caps { max_chunks: 1 })) is .Err(.Malformed)
+}

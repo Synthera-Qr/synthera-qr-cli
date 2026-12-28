@@ -1,0 +1,561 @@
+namespace image
+
+priv fn webp_pack(values: [u32], widths: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(32, 0)
+    let bit: u64 = 0
+    for i in 0..values.len {
+        for j in 0..widths[i] {
+            if (values[i] >> j) & 1 != 0 { out[bit / 8] = out[bit / 8] | (1u32 << (bit % 8).to_u32()).to_u8() }
+            bit += 1
+        }
+    }
+    out.truncate((bit + 7) / 8)
+    out
+}
+
+test "WebP bit reader matches a one-bit reference" {
+    let data: Vec<u8> = Vec.with_capacity_u8(64)
+    let state: u64 = 0x1234_5678
+    for _ in 0..64 {
+        state = (state * 48_271) % 2_147_483_647
+        data.push((state >> 16).to_u8())
+    }
+    let bits = WebpBits {}
+    let position: u64 = 0
+    let widths = [1u32, 3, 7, 2, 14, 8, 1, 5, 11, 4, 9, 6, 13, 16, 10, 3]
+    for step in 0..40 {
+        let width = widths[step % widths.len]
+        let expected: u32 = 0
+        for k in 0..width {
+            let p = position + k.to_u64()
+            let bit = (data[p / 8].to_u32() >> (p % 8).to_u32()) & 1
+            expected |= bit << k
+        }
+        assert webp_bits(data, mut bits, width)? == expected
+        position += width.to_u64()
+        assert bits.byte * 8 - bits.fill.to_u64() == position
+    }
+}
+
+priv fn webp_huff_tree(lengths: [u32]) -> WebpHuffTree fails { Error } {
+    let tree = WebpHuffTree {}
+    let codes: Vec<u32> = []
+    webp_huff_tree_into(lengths, mut tree, mut codes)?
+    tree
+}
+
+priv fn webp_huff_read(
+    tree: view WebpHuffTree,
+    data: [u8],
+    mut bits: WebpBits,
+) -> u32 fails { Error } {
+    webp_huff_read_flat(tree.root, tree.sub.view_of(), data, mut bits)?
+}
+
+priv fn webp_read_huffman(
+    data: [u8],
+    mut bits: WebpBits,
+    alphabet_size: u32,
+) -> WebpHuffTree fails { Error } {
+    let tree = WebpHuffTree {}
+    let scratch = WebpHuffScratch {}
+    let (simple, _) = webp_read_huffman_flat(
+        data, mut bits, alphabet_size, mut tree.root, mut tree.sub, mut scratch,
+    )?
+    tree.simple = simple
+    tree
+}
+
+test "WebP Huffman table decodes canonical codes" {
+    let lengths: Vec<u32> = [2, 3, 3, 1]
+    let tree = webp_huff_tree(lengths)?
+    let packed = webp_pack([0, 1, 0, 1, 1, 0, 1, 1, 1], [1, 1, 1, 1, 1, 1, 1, 1, 1])
+    let bits = WebpBits {}
+    assert webp_huff_read(tree, packed, mut bits)? == 3
+    assert webp_huff_read(tree, packed, mut bits)? == 0
+    assert webp_huff_read(tree, packed, mut bits)? == 1
+    assert webp_huff_read(tree, packed, mut bits)? == 2
+    assert bits.byte * 8 - bits.fill.to_u64() == 9
+}
+
+test "WebP Huffman table reads a subtable code" {
+    let lengths: Vec<u32> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 9]
+    let tree = webp_huff_tree(lengths)?
+    let values: Vec<u32> = []
+    let widths: Vec<u32> = []
+    for i in 0..9u32 {
+        for _ in 0..i { values.push(1); widths.push(1) }
+        values.push(0)
+        widths.push(1)
+    }
+    for _ in 0..9 { values.push(1); widths.push(1) }
+    let packed = webp_pack(values, widths)
+    let bits = WebpBits {}
+    for expected in 0..10u32 { assert webp_huff_read(tree, packed, mut bits)? == expected }
+    assert bits.byte * 8 - bits.fill.to_u64() == 54
+}
+
+priv fn webp_huff_result(data: [u8]) -> Result<WebpHuffTree, Error> {
+    let bits = WebpBits {}
+    try { .Ok(webp_read_huffman(data, mut bits, 40)?) } catch { err => .Err(err) }
+}
+
+test "WebP simple Huffman codes use singleton and numeric order" {
+    let single = webp_pack([1, 0, 1, 255], [1, 1, 1, 8])
+    let bits = WebpBits {}
+    let tree = webp_read_huffman(single, mut bits, 256)?
+    assert webp_huff_read(tree, single, mut bits)? == 255
+    assert bits.byte * 8 - bits.fill.to_u64() == 11
+
+    let reversed = webp_pack([1, 1, 1, 2, 1, 0, 1], [1, 1, 1, 8, 8, 1, 1])
+    let pair_bits = WebpBits {}
+    assert webp_bits(reversed, mut pair_bits, 1)? == 1
+    assert webp_bits(reversed, mut pair_bits, 1)? == 1
+    assert webp_bits(reversed, mut pair_bits, 1)? == 1
+    assert webp_bits(reversed, mut pair_bits, 8)? == 2
+    assert webp_bits(reversed, mut pair_bits, 8)? == 1
+    pair_bits = WebpBits {}
+    let pair = webp_read_huffman(reversed, mut pair_bits, 256)?
+    assert webp_huff_read(pair, reversed, mut pair_bits)? == 1
+    assert webp_huff_read(pair, reversed, mut pair_bits)? == 2
+
+    let duplicate = webp_pack([1, 1, 1, 7, 7], [1, 1, 1, 8, 8])
+    let duplicate_bits = WebpBits {}
+    let leaf = webp_read_huffman(duplicate, mut duplicate_bits, 40)?
+    assert webp_huff_read(leaf, duplicate, mut duplicate_bits)? == 7
+    assert webp_huff_result(webp_pack([1, 1, 1, 1, 200], [1, 1, 1, 8, 8])) is .Err(.Malformed)
+    assert webp_huff_result(webp_pack([0, 0, 0, 0], [1, 4, 3, 3])) is .Err(.Malformed)
+}
+
+test "WebP inverse subtract-green and palette expansion" {
+    let subtract = webp_apply_transform(WebpTransform { kind: 2, bits: 0, width: 1, table: [] }, [0x80010203], 1)?
+    assert subtract[0] == 0x80030205
+    let palette = webp_apply_transform(WebpTransform {
+        kind: 3,
+        bits: 0,
+        width: 3,
+        table: [0xff112233, 0x80445566],
+    }, [0x00000200], 1)?
+    assert palette.len() == 3
+    assert palette[0] == 0xff112233 && palette[1] == 0x80445566 && palette[2] == 0xff112233
+}
+
+test "WebP lossless decodes transparent palette pixels" {
+    let bytes = b"RIFF\x1c\x00\x00\x00WEBPVP8L\x0f\x00\x00\x00\x2f\x10\x00\x02\x10\x07\x10\xfd\x8f\xfe\x05\x22\xa2\xff\x01\x00"
+    let decoded = decode(bytes, Caps.default())?
+    assert decoded.w == 17 && decoded.h == 9 && decoded.pixels.len() == 612
+    for i in 0..153u32 {
+        let at = i.to_u64() * 4
+        assert decoded.pixels[at] == 255 && decoded.pixels[at + 1] == 0
+        assert decoded.pixels[at + 2] == 0 && decoded.pixels[at + 3] == 127
+    }
+}
+
+test "WebP short final word never manufactures a missing subtable bit" {
+    let tree = webp_huff_tree([1, 2, 3, 4, 5, 6, 7, 8, 9, 9])?
+    let bits = WebpBits {}
+    let result: Result<u32, Error> = try { .Ok(webp_huff_read(tree, [255], mut bits)?) } catch { e => .Err(e) }
+    assert result is .Err(.Malformed)
+}
+
+test "WebP canonical pairs ignore unused symbols" {
+    let lengths: Vec<u32> = Vec.filled(256, 0)
+    lengths[2] = 1
+    lengths[1] = 1
+    let tree = webp_huff_tree(lengths)?
+    let bits = WebpBits {}
+    assert webp_huff_read(tree, [2], mut bits)? == 1
+    assert webp_huff_read(tree, [2], mut bits)? == 2
+}
+
+priv fn webp_test_u32(mut out: Vec<u8>, value: u32) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+    out.push((value >> 16).to_u8())
+    out.push((value >> 24).to_u8())
+}
+
+priv fn webp_test_chunk(kind: [u8], payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(payload.len + 9)
+    out.push_bytes(kind)
+    webp_test_u32(mut out, payload.len.to_u32())
+    out.push_bytes(payload)
+    if payload.len % 2 == 1 { out.push(0) }
+    out
+}
+
+priv fn webp_test_riff(chunks: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(chunks.len() + 12)
+    out.push_bytes(b"RIFF")
+    webp_test_u32(mut out, chunks.len().to_u32() + 4)
+    out.push_bytes(b"WEBP")
+    out.push_bytes(chunks)
+    out
+}
+
+priv fn webp_test_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for value in data { out.push(value) }
+    out
+}
+
+priv fn webp_test_lossless_payload() -> Vec<u8> {
+    webp_test_bytes(b"\x2f\x10\x00\x02\x10\x07\x10\xfd\x8f\xfe\x05\x22\xa2\xff\x01\x00")
+}
+
+priv fn webp_test_lossy_payload() -> Vec<u8> {
+    webp_test_bytes(b"\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00")
+}
+
+priv fn webp_test_vp8x(w: u32, h: u32) -> Vec<u8> {
+    let payload: Vec<u8> = [2, 0, 0, 0]
+    for shift in [0u32, 8, 16] { payload.push(((w - 1) >> shift).to_u8()) }
+    for shift in [0u32, 8, 16] { payload.push(((h - 1) >> shift).to_u8()) }
+    webp_test_chunk(b"VP8X", payload)
+}
+
+priv fn webp_test_anmf(w: u32, h: u32, left: u32, children: Vec<u8>) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity_u8(children.len() + 16)
+    for shift in [0u32, 8, 16] { payload.push((left / 2 >> shift).to_u8()) }
+    for shift in [0u32, 8, 16] { payload.push((0 >> shift).to_u8()) }
+    for shift in [0u32, 8, 16] { payload.push(((w - 1) >> shift).to_u8()) }
+    for shift in [0u32, 8, 16] { payload.push(((h - 1) >> shift).to_u8()) }
+    payload.push_bytes(b"\x00\x00\x00\x00")
+    payload.push_bytes(children)
+    webp_test_chunk(b"ANMF", payload)
+}
+
+priv fn webp_test_outcome(bytes: [u8], caps: Caps) -> Result<Image, Error> {
+    try { .Ok(decode(bytes, caps)?) } catch { err => .Err(err) }
+}
+
+test "WebP lossy rejects malformed frames before trailing chunks" {
+    let chunks = webp_test_chunk(b"VP8 ", webp_test_lossy_payload())
+    chunks.push_bytes(webp_test_chunk(b"VP8L", webp_test_lossless_payload()))
+    assert webp_test_outcome(webp_test_riff(chunks), Caps { max_pixels: 1 }) is .Err(.Malformed)
+    let animated = webp_test_chunk(b"VP8 ", webp_test_lossy_payload())
+    animated.push_bytes(webp_test_anmf(1, 1, 2, webp_test_chunk(b"VP8L", webp_test_lossless_payload())))
+    assert webp_test_outcome(webp_test_riff(animated), Caps { max_pixels: 1 }) is .Err(.Malformed)
+}
+
+test "WebP lossless enforces canvas and animation grammar" {
+    let chunks = webp_test_vp8x(32768, 32768)
+    // The canvas has to declare the alpha its lossless frame carries.
+    chunks[8] = 0x12
+    chunks.push_bytes(webp_test_chunk(b"ANIM", b"\x00\x00\x00\x00\x00\x00"))
+    chunks.push_bytes(webp_test_anmf(17, 9, 0, webp_test_chunk(b"VP8L", webp_test_lossless_payload())))
+    assert webp_test_outcome(webp_test_riff(chunks), Caps { max_pixels: 0xffffffff }) is .Err(.PixelLimit { w: 32768, h: 32768 })
+    let bad = webp_test_vp8x(17, 9)
+    bad.push_bytes(webp_test_chunk(b"ANIM", b"\x00\x00\x00\x00\x00\x00"))
+    let children = webp_test_chunk(b"JUNK", b"")
+    children.push_bytes(webp_test_chunk(b"VP8L", webp_test_lossless_payload()))
+    bad.push_bytes(webp_test_anmf(17, 9, 0, children))
+    assert webp_test_outcome(webp_test_riff(bad), Caps.default()) is .Err(.Unsupported)
+}
+
+test "WebP inverse subtract-green wraps channels without trapping" {
+    let decoded = webp_apply_transform(WebpTransform { kind: 2, bits: 0, width: 1, table: [] }, [0xffffff01], 1)?
+    assert decoded[0] == 0xfffeff00
+}
+
+
+priv fn webp_test_point_outcome(bytes: [u8], caps: Caps) -> Result<Image, Error> {
+    try {
+        let header = inspect(bytes, caps)?
+        .Ok(vp8_decode_container_point(bytes, header, caps)?)
+    } catch { err => .Err(err) }
+}
+
+priv fn webp_test_yuv_outcome(bytes: [u8], caps: Caps) -> Result<Image, Error> {
+    try {
+        let header = inspect(bytes, caps)?
+        .Ok(vp8_decode_container_yuv(bytes, header, caps)?)
+    } catch { err => .Err(err) }
+}
+
+priv fn webp_test_image_rs_outcome(bytes: [u8], caps: Caps) -> Result<Image, Error> {
+    try {
+        let header = inspect(bytes, caps)?
+        .Ok(vp8_decode_container_image_rs(bytes, header, caps)?)
+    } catch { err => .Err(err) }
+}
+
+priv fn webp_test_lossy_animation_size(w: u32, h: u32, children: Vec<u8>, alpha: bool) -> Vec<u8> {
+    let chunks = webp_test_vp8x(w, h)
+    if alpha { chunks[8] = 0x12 }
+    chunks.push_bytes(webp_test_chunk(b"ANIM", b"\x00\x00\x00\x00\x00\x00"))
+    chunks.push_bytes(webp_test_anmf(w, h, 0, children))
+    webp_test_riff(chunks)
+}
+
+priv fn webp_test_lossy_animation(children: Vec<u8>, alpha: bool) -> Vec<u8> {
+    webp_test_lossy_animation_size(17, 9, children, alpha)
+}
+
+test "WebP lossy enforces canvas caps in every decode mode" {
+    let chunks = webp_test_vp8x(32768, 32768)
+    chunks.push_bytes(webp_test_chunk(b"ANIM", b"\x00\x00\x00\x00\x00\x00"))
+    chunks.push_bytes(webp_test_anmf(1, 1, 0, webp_test_chunk(b"VP8 ", webp_test_lossy_payload())))
+    let bytes = webp_test_riff(chunks)
+    let caps = Caps { max_pixels: 0xffffffff }
+    assert webp_test_outcome(bytes, caps) is .Err(.PixelLimit { w: 32768, h: 32768 })
+    assert webp_test_point_outcome(bytes, caps) is .Err(.PixelLimit { w: 32768, h: 32768 })
+    assert webp_test_yuv_outcome(bytes, caps) is .Err(.PixelLimit { w: 32768, h: 32768 })
+    assert webp_test_image_rs_outcome(bytes, caps) is .Err(.PixelLimit { w: 32768, h: 32768 })
+}
+
+test "WebP lossy rejects malformed animation children in every decode mode" {
+    for child_len in 0..3u32 {
+        let payload: Vec<u8> = []
+        for _ in 0..child_len { payload.push(0) }
+        let bytes = webp_test_lossy_animation(webp_test_chunk(b"VP8 ", payload), false)
+        assert webp_test_outcome(bytes, Caps.default()) is .Err(.Malformed)
+        assert webp_test_point_outcome(bytes, Caps.default()) is .Err(.Malformed)
+        assert webp_test_yuv_outcome(bytes, Caps.default()) is .Err(.Malformed)
+        assert webp_test_image_rs_outcome(bytes, Caps.default()) is .Err(.Malformed)
+    }
+    let zero_alpha = webp_test_chunk(b"ALPH", b"")
+    zero_alpha.push_bytes(webp_test_chunk(b"VP8 ", webp_test_lossy_payload()))
+    let zero = webp_test_lossy_animation(zero_alpha, true)
+    assert webp_test_outcome(zero, Caps.default()) is .Err(.Malformed)
+    assert webp_test_point_outcome(zero, Caps.default()) is .Err(.Malformed)
+    assert webp_test_yuv_outcome(zero, Caps.default()) is .Err(.Malformed)
+    assert webp_test_image_rs_outcome(zero, Caps.default()) is .Err(.Malformed)
+    let duplicate_alpha = webp_test_chunk(b"ALPH", b"\x00")
+    duplicate_alpha.push_bytes(webp_test_chunk(b"ALPH", b"\x00"))
+    duplicate_alpha.push_bytes(webp_test_chunk(b"VP8 ", webp_test_lossy_payload()))
+    assert webp_test_outcome(webp_test_lossy_animation(duplicate_alpha, true), Caps.default()) is .Err(.Malformed)
+    let unexpected_alpha = webp_test_chunk(b"ALPH", b"\x00")
+    unexpected_alpha.push_bytes(webp_test_chunk(b"VP8 ", webp_test_lossy_payload()))
+    assert webp_test_outcome(webp_test_lossy_animation(unexpected_alpha, false), Caps.default()) is .Err(.Malformed)
+    let junk = webp_test_chunk(b"JUNK", b"")
+    junk.push_bytes(webp_test_chunk(b"VP8 ", webp_test_lossy_payload()))
+    assert webp_test_outcome(webp_test_lossy_animation(junk, false), Caps.default()) is .Err(.Unsupported)
+}
+
+test "WebP lossy counts animation children against the chunk cap" {
+    let bytes = webp_test_lossy_animation(webp_test_chunk(b"VP8 ", webp_test_lossy_payload()), false)
+    assert webp_test_outcome(bytes, Caps { max_chunks: 3 }) is .Err(.Malformed)
+    assert webp_test_point_outcome(bytes, Caps { max_chunks: 3 }) is .Err(.Malformed)
+    assert webp_test_yuv_outcome(bytes, Caps { max_chunks: 3 }) is .Err(.Malformed)
+    assert webp_test_image_rs_outcome(bytes, Caps { max_chunks: 3 }) is .Err(.Malformed)
+}
+
+
+test "WebP test decode modes reject arbitrary short input" {
+    let bytes = webp_test_riff(webp_test_chunk(b"VP8 ", webp_test_lossy_payload()))
+    let header = inspect(bytes, Caps.default())?
+    for len in 0..12u64 {
+        let point: Result<Image, Error> = try { .Ok(vp8_decode_container_point(bytes.view_of()[0..len], header, Caps.default())?) } catch { err => .Err(err) }
+        let yuv: Result<Image, Error> = try { .Ok(vp8_decode_container_yuv(bytes.view_of()[0..len], header, Caps.default())?) } catch { err => .Err(err) }
+        let compat: Result<Image, Error> = try { .Ok(vp8_decode_container_image_rs(bytes.view_of()[0..len], header, Caps.default())?) } catch { err => .Err(err) }
+        if len < 4 { assert point is .Err(.Unsupported) && yuv is .Err(.Unsupported) && compat is .Err(.Unsupported) }
+        else { assert point is .Err(.Malformed) && yuv is .Err(.Malformed) && compat is .Err(.Malformed) }
+    }
+}
+
+
+test "WebP lossless animation applies blending" {
+    let blended = decode(b"\x52\x49\x46\x46\x54\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x58\x0a\x00\x00\x00\x12\x00\x00\x00\x00\x00\x00\x00\x00\x00\x41\x4e\x49\x4d\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x41\x4e\x4d\x46\x28\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x64\x00\x00\x00\x56\x50\x38\x4c\x10\x00\x00\x00\x2f\x00\x00\x00\x10\x07\x50\x8a\x2a\xd4\x23\x02\x11\xd1\xff\x00", Caps.default())?
+    assert std.bytes.eq(blended.pixels, [0, 0, 0, 0])
+    let unblended = decode(b"\x52\x49\x46\x46\x54\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x58\x0a\x00\x00\x00\x12\x00\x00\x00\x00\x00\x00\x00\x00\x00\x41\x4e\x49\x4d\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x41\x4e\x4d\x46\x28\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x64\x00\x00\x02\x56\x50\x38\x4c\x10\x00\x00\x00\x2f\x00\x00\x00\x10\x07\x50\x8a\x2a\xd4\x23\x02\x11\xd1\xff\x00", Caps.default())?
+    assert std.bytes.eq(unblended.pixels, [10, 20, 30, 0])
+}
+
+
+priv fn webp_test_inspect_outcome(bytes: [u8], caps: Caps) -> Result<Header, Error> {
+    try { .Ok(inspect(bytes, caps)?) } catch { err => .Err(err) }
+}
+
+priv fn webp_test_find_lossy_outcome(bytes: [u8], header: Header, caps: Caps) -> Result<WebpFrame, Error> {
+    try { .Ok(vp8_frame(bytes, header, caps)?) } catch { err => .Err(err) }
+}
+
+test "WebP ANMF requires alpha before the bitstream and permits trailing unknown chunks" {
+    let reversed_children = webp_test_chunk(b"VP8 ", webp_test_lossy_payload())
+    reversed_children.push_bytes(webp_test_chunk(b"ALPH", b"\x00"))
+    let reversed = webp_test_lossy_animation_size(1, 1, reversed_children, true)
+    assert webp_test_inspect_outcome(reversed, Caps.default()) is .Err(.Malformed)
+    let reversed_header = Header { format: .Webp, w: 1, h: 1, channels: 4, has_alpha: true }
+    assert webp_test_find_lossy_outcome(reversed, reversed_header, Caps.default()) is .Err(.Malformed)
+
+    let trailing_children = webp_test_chunk(b"VP8 ", webp_test_lossy_payload())
+    trailing_children.push_bytes(webp_test_chunk(b"JUNK", b""))
+    let trailing = webp_test_lossy_animation_size(1, 1, trailing_children, false)
+    let trailing_header = inspect(trailing, Caps.default())?
+    assert webp_test_find_lossy_outcome(trailing, trailing_header, Caps.default()) is .Ok(_)
+
+    let alpha_trailing_children = webp_test_chunk(b"ALPH", b"\x00")
+    alpha_trailing_children.push_bytes(webp_test_chunk(b"VP8 ", webp_test_lossy_payload()))
+    alpha_trailing_children.push_bytes(webp_test_chunk(b"JUNK", b""))
+    let alpha_trailing = webp_test_lossy_animation_size(1, 1, alpha_trailing_children, true)
+    let alpha_header = inspect(alpha_trailing, Caps.default())?
+    assert webp_test_find_lossy_outcome(alpha_trailing, alpha_header, Caps.default()) is .Ok(_)
+
+    let known_trailing_children = webp_test_chunk(b"VP8 ", webp_test_lossy_payload())
+    known_trailing_children.push_bytes(webp_test_chunk(b"VP8L", webp_test_lossless_payload()))
+    let known_trailing = webp_test_lossy_animation_size(1, 1, known_trailing_children, false)
+    assert webp_test_inspect_outcome(known_trailing, Caps.default()) is .Err(.Malformed)
+    let lossless_alpha_children = webp_test_chunk(b"ALPH", b"\x00")
+    lossless_alpha_children.push_bytes(webp_test_chunk(b"VP8L", webp_test_lossless_payload()))
+    let lossless_alpha = webp_test_lossy_animation_size(17, 9, lossless_alpha_children, true)
+    assert webp_test_inspect_outcome(lossless_alpha, Caps.default()) is .Err(.Malformed)
+}
+
+test "WebP ANMF rejects a missing odd-child pad and direct decode honors caps" {
+    let payload: Vec<u8> = webp_test_lossy_payload()
+    payload.push(0)
+    let children: Vec<u8> = []
+    children.push_bytes(b"VP8 ")
+    webp_test_u32(mut children, payload.len().to_u32())
+    children.push_bytes(payload)
+    let odd = webp_test_lossy_animation_size(1, 1, children, false)
+    assert webp_test_inspect_outcome(odd, Caps.default()) is .Err(.Malformed)
+    let lossless_children: Vec<u8> = []
+    lossless_children.push_bytes(b"VP8L")
+    let lossless_payload = webp_test_lossless_payload()
+    lossless_payload.push(0)
+    webp_test_u32(mut lossless_children, lossless_payload.len().to_u32())
+    lossless_children.push_bytes(lossless_payload)
+    let odd_lossless = webp_test_lossy_animation_size(17, 9, lossless_children, false)
+    assert webp_test_inspect_outcome(odd_lossless, Caps.default()) is .Err(.Malformed)
+    assert webp_test_outcome(odd_lossless, Caps.default()) is .Err(.Malformed)
+
+    let still = webp_test_riff(webp_test_chunk(b"VP8 ", webp_test_lossy_payload()))
+    let header = inspect(still, Caps.default())?
+    let point: Result<Image, Error> = try { .Ok(vp8_decode_container_point(still, header, Caps { max_pixels: 0 })?) } catch { err => .Err(err) }
+    let yuv: Result<Image, Error> = try { .Ok(vp8_decode_container_yuv(still, header, Caps { max_pixels: 0 })?) } catch { err => .Err(err) }
+    assert point is .Err(.PixelLimit { w: 1, h: 1 }) && yuv is .Err(.PixelLimit { w: 1, h: 1 })
+    still[0] = 0
+    let bad_point: Result<Image, Error> = try { .Ok(vp8_decode_container_point(still, header, Caps.default())?) } catch { err => .Err(err) }
+    let bad_yuv: Result<Image, Error> = try { .Ok(vp8_decode_container_yuv(still, header, Caps.default())?) } catch { err => .Err(err) }
+    assert bad_point is .Err(.Unsupported) && bad_yuv is .Err(.Unsupported)
+}
+
+test "VP8L direct RGBA LZ guards, periodic cache skip, and swizzle_row parity" {
+    let empty_u8: [u8] = []
+    let empty_u16: [u16] = []
+    let empty_u32: [u32] = []
+    let z8 = [0u8; 16]
+    let z16 = [0u16; 1024]
+    let z32 = [0u32; 256]
+    let px: Vec<u32> = Vec.filled(8, 0u32)
+    let ca: Vec<u32> = Vec.filled(8, 0u32)
+    let init = WebpAlphaState { byte: 0, acc: 0, fill: 0, index: 0 }
+    let (s0, lc0, e0) = webp_fast_direct_rgba_lz(4, 4, z16, z32, z32, empty_u32, 0, 0, 0, 0, 0, mut ca.view_of_mut(), 29, 0, mut px.view_of_mut(), empty_u8, init)
+    assert s0.index == 0 && lc0 == 0 && e0 == 0
+    let (s1, _, e1) = webp_fast_direct_rgba_lz(4, 4, z16, z32, z32, empty_u32, 0, 0, 0, 0, 0, mut ca.view_of_mut(), 29, 0, mut px.view_of_mut(), z8, WebpAlphaState { byte: 0, acc: 0, fill: 64, index: 0 })
+    assert s1.fill == 64 && e1 == 0
+    let (s2, _, e2) = webp_fast_direct_rgba_lz(4, 4, empty_u16, z32, z32, empty_u32, 0, 0, 0, 0, 0, mut ca.view_of_mut(), 29, 0, mut px.view_of_mut(), z8, init)
+    assert s2.index == 0 && e2 == 0
+    let (s3, _, e3) = webp_fast_direct_rgba_lz(4, 4, z16, z32, z32, empty_u32, 0, 0, 0, 0, 0, mut ca.view_of_mut(), 29, 0, mut px.view_of_mut(), z8, WebpAlphaState { byte: 0, acc: 0, fill: 0, index: 4 })
+    assert s3.index == 4 && e3 == 0
+    let (s4, _, e4) = webp_fast_direct_rgba_lz(4, 16, z16, z32, z32, empty_u32, 0, 0, 0, 0, 0, mut ca.view_of_mut(), 29, 0, mut px.view_of_mut(), z8, init)
+    assert s4.index == 0 && e4 == 0
+    // Periodic match cache skip equivalence for distance > 64 (d=73, length=200)
+    let pbuf: Vec<u32> = Vec.filled(300, 0u32)
+    for i in 0..80u64 { pbuf[i] = (0x1234_5678u32 ^ (i.to_u32() * 0x0101_0103u32)) }
+    webp_copy_match(mut pbuf.view_of_mut(), 80, 73, 200)
+    let c_full: Vec<u32> = Vec.filled(64, 0u32)
+    let c_skip: Vec<u32> = Vec.filled(64, 0u32)
+    webp_fill_cache(pbuf.view_of(), 0, 280, mut c_full.view_of_mut(), 26)
+    webp_fill_cache(pbuf.view_of(), 0, 80, mut c_skip.view_of_mut(), 26)
+    webp_fill_cache(pbuf.view_of(), 280 - 73, 280, mut c_skip.view_of_mut(), 26)
+    for i in 0..64u64 { assert c_full[i] == c_skip[i] }
+    // webp_swizzle_row parity across scalar, 4-px, and 16-px AVX2 widths
+    let ws: [u64; 12] = [0, 1, 3, 4, 5, 15, 16, 17, 31, 32, 33, 64]
+    for wi in 0..12u64 {
+        let w = ws[wi]
+        let src: Vec<u32> = Vec.filled(w, 0u32)
+        for i in 0..w { src[i] = 0xa000_0000u32 | ((i.to_u32() * 17) << 16) | ((i.to_u32() * 31) << 8) | (i.to_u32() * 7) }
+        let dst: Vec<u8> = Vec.filled(w * 4, 0u8)
+        webp_swizzle_row(src.view_of(), mut dst.view_of_mut())
+        for i in 0..w {
+            let v = src[i]
+            assert dst[i * 4] == ((v >> 16) & 255).to_u8()
+            assert dst[i * 4 + 1] == ((v >> 8) & 255).to_u8()
+            assert dst[i * 4 + 2] == (v & 255).to_u8()
+            assert dst[i * 4 + 3] == (v >> 24).to_u8()
+        }
+    }
+}
+
+test "webp_lossless rejects out-of-range, wrapping, and overflowing frame bounds" {
+    let hdr = Header { format: .Webp, w: 1, h: 1, channels: 4, has_alpha: true }
+    let valid_vp8l = [0x2fu8, 0, 0, 0, 0, 0, 0, 0]
+    let f_wrap = WebpFrame { at: std.u64.MAX, len: 1, alpha_at: 0, alpha_len: 0, left: 0, top: 0, w: 1, h: 1, blend: false }
+    assert (try webp_lossless(valid_vp8l, hdr, f_wrap)) is .Err(.Malformed)
+    let f_oob = WebpFrame { at: 4, len: 10, ..f_wrap }
+    assert (try webp_lossless(valid_vp8l, hdr, f_oob)) is .Err(.Malformed)
+    let f_short = WebpFrame { at: 0, len: 4, ..f_wrap }
+    assert (try webp_lossless(valid_vp8l, hdr, f_short)) is .Err(.Malformed)
+    let f_left = WebpFrame { at: 0, len: 8, left: std.u32.MAX, ..f_wrap }
+    assert (try webp_lossless(valid_vp8l, hdr, f_left)) is .Err(.Malformed)
+    let f_top = WebpFrame { at: 0, len: 8, top: 1, ..f_wrap }
+    assert (try webp_lossless(valid_vp8l, hdr, f_top)) is .Err(.Malformed)
+    let f_zero = WebpFrame { at: 0, len: 8, w: 0, ..f_wrap }
+    assert (try webp_lossless(valid_vp8l, hdr, f_zero)) is .Err(.Malformed)
+    let f_dim = WebpFrame { at: 0, len: 8, w: 2, ..f_wrap }
+    assert (try webp_lossless(valid_vp8l, Header { w: 2, ..hdr }, f_dim)) is .Err(.Malformed)
+    let huge = Header { w: 0x8000_0000, h: 0x8000_0000, ..hdr }
+    assert (try webp_lossless(valid_vp8l, huge, WebpFrame { at: 0, len: 8, ..f_wrap })) is .Err(.PixelLimit { .. })
+}
+
+test "VP8L decode_into matches decode, reuses capacity, and preserves out on error" {
+    let caps = Caps.default()
+    let w: u32 = 16u32
+    let h: u32 = 12u32
+    let px: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            px.push(((x * 13u32 + y * 29u32) & 255u32).to_u8())
+            px.push(((x * 37u32 + y * 7u32) & 255u32).to_u8())
+            px.push(((x * 5u32 + y * 43u32) & 255u32).to_u8())
+            px.push((if (x & 1u32) == 0u32 { 255u32 } else { 180u32 }).to_u8())
+        }
+    }
+    let enc = webp_encode(Image { w, h, pixels: px.clone() })?
+    let expected = decode(enc.view_of(), caps)?
+    assert std.bytes.eq(expected.pixels.view_of(), px.view_of())
+
+    let out: Vec<u8> = []
+    let h1 = decode_into(enc.view_of(), caps, mut out)?
+    assert h1.format == .Webp && h1.w == w && h1.h == h
+    assert std.bytes.eq(out.view_of(), expected.pixels.view_of())
+    for i in 0..out.len() { out[i] = 0x5cu8 }
+    out.clear()
+    let cap_before = out.cap()
+    let h2 = decode_into(enc.view_of(), caps, mut out)?
+    assert h2.w == w && h2.h == h && out.cap() == cap_before
+    assert std.bytes.eq(out.view_of(), expected.pixels.view_of())
+
+    // decode_source_into reuses the same buffer without growing.
+    out.clear()
+    let src = image_source(enc.view_of(), caps)?
+    let hs = decode_source_into(enc.view_of(), move src, caps, .Fancy, mut out)?
+    assert hs.w == w && hs.h == h && out.cap() == cap_before
+    assert std.bytes.eq(out.view_of(), expected.pixels.view_of())
+
+    // Non-empty prefix preserved.
+    let prefixed: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x55u8]
+    let _ = decode_into(enc.view_of(), caps, mut prefixed)?
+    assert prefixed.len() == 5u64 + expected.pixels.len()
+    assert std.bytes.eq(prefixed.view_of()[0..5], b"\xde\xad\xbe\xef\x55")
+    assert std.bytes.eq(prefixed.view_of()[5..prefixed.len()], expected.pixels.view_of())
+
+    // Mid-frame truncated VP8L payload (valid RIFF header + VP8L 5-byte signature/dims, cut mid-stream).
+    let vp8l_payload = enc.view_of()[20..enc.len()]
+    let cut_vp8l = webp_test_riff(webp_test_chunk(b"VP8L", vp8l_payload[0..std.num.min<u64>(vp8l_payload.len() / 2u64, vp8l_payload.len() - 1u64)]))
+    for bad in [enc.view_of()[0..enc.len() / 2u64], cut_vp8l.view_of()] {
+        let p: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x55u8]
+        assert (try decode_into(bad, caps, mut p)) is .Err(.Malformed)
+        assert p.len() == 5u64 && std.bytes.eq(p.view_of(), b"\xde\xad\xbe\xef\x55")
+        let small: Vec<u8> = Vec.with_capacity_u8(16u64)
+        let sc = small.cap()
+        assert (try decode_into(bad, caps, mut small)) is .Err(.Malformed)
+        assert small.len() == 0u64 && small.cap() == sc
+    }
+    let p_cap: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x55u8]
+    assert (try decode_into(enc.view_of(), Caps { max_pixels: 4u64 }, mut p_cap)) is .Err(.PixelLimit { .. })
+    assert p_cap.len() == 5u64 && std.bytes.eq(p_cap.view_of(), b"\xde\xad\xbe\xef\x55")
+}

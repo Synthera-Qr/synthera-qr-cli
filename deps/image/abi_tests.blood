@@ -1,0 +1,13 @@
+/// Unit tests for internal `image.abi` helpers.
+namespace image.abi
+
+test "normalized content is never overwritten by its status record" {
+    let out: [u8; 32] = [0; 32]
+    let record: [u8; 16] = [0; 16]
+    let encoded: Vec<u8> = b"abcdefghijklmnopq"
+    let result = image.NormalizeResult.Content { bytes: encoded, mime: "image/png" }
+    let status = emit_normalized(result, mut out, mut record)
+    assert status == 17 && out[0] == 'a' && out[15] == 'p' && out[16] == 'q'
+    let empty = image.NormalizeResult.Content { bytes: [], mime: "image/png" }
+    assert emit_normalized(empty, mut out, mut record) == -DECODE_ERROR.to_i64()
+}

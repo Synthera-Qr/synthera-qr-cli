@@ -1,0 +1,576 @@
+namespace image.tests
+
+priv fn webp_sample(w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let red = ((x * 37 + y * 11) & 255).to_u8()
+            let green = ((x * 5 + y * 29 + 64) & 255).to_u8()
+            let blue = ((x * 13 + y * 7 + 191) & 255).to_u8()
+            let alpha = (if (x + y) % 7 == 0 { 0 } else { ((x * 17 + y * 3) & 255) }).to_u8()
+            out.push(red)
+            out.push(green)
+            out.push(blue)
+            out.push(alpha)
+        }
+    }
+    out
+}
+
+test "WebP lossless keeps every channel exact, including RGB under zero alpha" {
+    let source = image.Image { w: 9, h: 5, pixels: webp_sample(9, 5) }
+    let encoded = image.webp_encode(source)?
+    assert encoded.view_of()[0..4].eq(b"RIFF")
+    assert encoded.view_of()[8..12].eq(b"WEBP")
+    assert encoded.view_of()[12..16].eq(b"VP8L")
+    let decoded = image.decode(encoded, image.Caps.default())?
+    assert decoded.w == 9 && decoded.h == 5
+    assert std.bytes.eq(decoded.pixels, source.pixels)
+    assert decoded.pixels[0] == 0 && decoded.pixels[1] == 64
+    assert decoded.pixels[2] == 191 && decoded.pixels[3] == 0
+}
+
+test "WebP lossless round-trips a single pixel that is fully transparent" {
+    let source = image.Image { w: 1, h: 1, pixels: [7, 200, 31, 0] }
+    let encoded = image.webp_encode(source)?
+    let decoded = image.decode(encoded, image.Caps.default())?
+    assert std.bytes.eq(decoded.pixels, b"\x07\xc8\x1f\x00")
+}
+
+test "WebP lossless run and row matches re-expand to identical pixels" {
+    let solid: Vec<u8> = Vec.with_capacity_u8(128 * 4)
+    for _ in 0..128 { solid.push_bytes(b"\x21\x43\x65\x87") }
+    let striped: Vec<u8> = Vec.with_capacity_u8(64 * 8 * 4)
+    for y in 0..8u32 {
+        for x in 0..64u32 {
+            let shade = ((x * 3 + y) & 255).to_u8()
+            striped.push(shade)
+            striped.push(shade ^ 0x5a)
+            striped.push(255 - shade)
+            striped.push(255)
+        }
+    }
+    for source in [
+        image.Image { w: 128, h: 1, pixels: solid },
+        image.Image { w: 64, h: 8, pixels: striped },
+    ] {
+        let decoded = image.decode(image.webp_encode(source)?, image.Caps.default())?
+        assert std.bytes.eq(decoded.pixels, source.pixels)
+    }
+}
+
+test "WebP lossless accepts the largest 14-bit width" {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(16_384 * 4)
+    for _ in 0..16_384 { pixels.push_bytes(b"\x01\x02\x03\x04") }
+    let encoded = image.webp_encode(image.Image { w: 16_384, h: 1, pixels })?
+    assert encoded.view_of()[12..16].eq(b"VP8L")
+    let decoded = image.decode(encoded, image.Caps.default())?
+    assert decoded.w == 16_384 && decoded.pixels.len() == 16_384 * 4
+}
+
+test "WebP encoder refuses zero, oversized, and short rasters" {
+    let zero: Result<Vec<u8>, image.Error> = try {
+        .Ok(image.webp_encode(image.Image { w: 0, h: 1, pixels: [] })?)
+    } catch { err => .Err(err) }
+    assert zero is .Err(.Unsupported)
+    let oversized: Result<Vec<u8>, image.Error> = try {
+        .Ok(image.webp_encode(image.Image { w: 16_385, h: 1, pixels: [] })?)
+    } catch { err => .Err(err) }
+    assert oversized is .Err(.PixelLimit { w: 16_385, h: 1 })
+    let short: Result<Vec<u8>, image.Error> = try {
+        .Ok(image.webp_encode(image.Image { w: 2, h: 1, pixels: [1, 2, 3, 4] })?)
+    } catch { err => .Err(err) }
+    assert short is .Err(.Malformed)
+}
+
+test "WebP encoder batched opaque and alpha literal round-trip" {
+    let dims: [(u32, u32); 6] = [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1), (19, 17)]
+    let seed: u64 = 0x1357_9bdf
+    for di in 0..6u64 {
+        let (w, h) = dims[di]
+        for vary_alpha in [false, true] {
+            let px: Vec<u8> = Vec.with_capacity_u8((w * h).to_u64() * 4)
+            let exp: Vec<u8> = Vec.with_capacity_u8((w * h).to_u64() * 4)
+            for _ in 0..(w * h) {
+                seed = (seed * 1_664_525 + 1_013_904_223) & 0xffff_ffffu64
+                let r = (seed >> 24).to_u8(); let g = (seed >> 16).to_u8()
+                let b = (seed >> 8).to_u8(); let a = if vary_alpha { (seed & 255).to_u8() } else { 255u8 }
+                px.push(r); px.push(g); px.push(b); px.push(a)
+                exp.push(r); exp.push(g); exp.push(b); exp.push(a)
+            }
+            let enc = image.webp_encode(image.Image { w, h, pixels: px })?
+            let dec = image.decode(enc, image.Caps.default())?
+            assert dec.w == w && dec.h == h && std.bytes.eq(dec.pixels, exp)
+        }
+    }
+}
+
+test "entropy.canonical handles u32 weight sums and enforces length and symbol limits" {
+    let .Some(pair) = image.entropy.canonical([0xffff_ffffu32, 1u32], 15) else {
+        assert false
+        return
+    }
+    assert pair.single is .None
+    assert (pair.words[0] & 15) == 1 && (pair.words[1] & 15) == 1
+    assert (pair.words[0] >> 4) != (pair.words[1] >> 4)
+
+    let .Some(quad) = image.entropy.canonical([0xffff_ffffu32; 4], 2) else {
+        assert false
+        return
+    }
+    assert quad.single is .None
+    for i in 0..4u64 { assert (quad.words[i] & 15) == 2 }
+
+    let .Some(halved) = image.entropy.canonical([0xffff_ffffu32, 1u32, 1u32, 1u32], 2) else {
+        assert false
+        return
+    }
+    assert halved.single is .None
+    for i in 0..4u64 { assert (halved.words[i] & 15) == 2 }
+
+    let .Some(tight) = image.entropy.canonical([0xffff_ffffu32, 1u32], 1) else {
+        assert false
+        return
+    }
+    assert tight.single is .None
+    assert (tight.words[0] & 15) == 1 && (tight.words[1] & 15) == 1
+
+    let full = [0xffff_ffffu32; 280]
+    let .Some(wide) = image.entropy.canonical(full, 15) else {
+        assert false
+        return
+    }
+    assert wide.single is .None
+    for i in 0..280u64 {
+        let bits = wide.words[i] & 15
+        assert bits >= 1 && bits <= 15
+    }
+}
+
+test "entropy.Writer preserves reservoir invariants across put and part handoff" {
+    let w = image.entropy.Writer.new(16)
+    w.push_bytes(b"AB")
+    w.put(0x15u32, 5u32)
+    w.put(0u32, 60u32)
+    let out = w.finish()
+    assert out.len() == 11 && out[0] == 'A' && out[1] == 'B' && out[2] == 0x15u8
+    for i in 3..11u64 { assert out[i] == 0u8 }
+
+    let w2 = image.entropy.Writer.new(8)
+    w2.put(0x3a5u32, 11u32)
+    let (buf, acc, used) = w2.flush_parts()
+    assert buf.len() == 1 && buf[0] == 0xa5u8 && acc == 0x3u64 && used == 3u64
+    let w3 = image.entropy.Writer.from_parts(move buf, acc | 0xf0u64, used)
+    w3.put(0x1fu32, 5u32)
+    let out2 = w3.finish()
+    assert out2.view_of().eq([0xa5u8, 0xfbu8])
+
+    let w4 = image.entropy.Writer.from_parts([], 0xffu64, 0u64)
+    assert w4.finish().len() == 0
+    let w5 = image.entropy.Writer.from_parts([], 0xffu64, 7u64)
+    assert w5.finish().view_of().eq([0x7fu8])
+}
+
+test "entropy.Writer.put masks high bits above width" {
+    let w1 = image.entropy.Writer.new(4)
+    w1.put(0xffu32, 1u32)
+    w1.put(0u32, 7u32)
+    assert w1.finish().view_of().eq([0x01u8])
+
+    let w_zero = image.entropy.Writer.new(4)
+    w_zero.put(0xffu32, 0u32)
+    assert w_zero.finish().len() == 0
+
+    let w_mid = image.entropy.Writer.new(4)
+    w_mid.put(0x01u32, 1u32)
+    w_mid.put(0xffff_ffffu32, 0u32)
+    w_mid.put(0u32, 7u32)
+    assert w_mid.finish().view_of().eq([0x01u8])
+
+    let w32 = image.entropy.Writer.new(8)
+    w32.put(0xffff_ffffu32, 32u32)
+    w32.put(0u32, 8u32)
+    assert w32.finish().view_of().eq([0xffu8, 0xff, 0xff, 0xff, 0])
+
+    let w60 = image.entropy.Writer.new(12)
+    w60.put(0xffff_ffffu32, 60u32)
+    w60.put(0xfu32, 4u32)
+    assert w60.finish().view_of().eq([0xffu8, 0xff, 0xff, 0xff, 0, 0, 0, 0xf0])
+
+    let w_spill = image.entropy.Writer.new(12)
+    w_spill.put(0u32, 60u32)
+    w_spill.put(0xffu32, 1u32)
+    w_spill.put(0u32, 7u32)
+    assert w_spill.finish().view_of().eq([0u8, 0, 0, 0, 0, 0, 0, 0x10, 0])
+}
+
+test "webp_encode round-trips repeating run-length and single-pixel translucent inputs" {
+    let px: Vec<u8> = Vec.with_capacity_u8(32 * 4)
+    for _ in 0..32u32 {
+        px.push(12); px.push(34); px.push(56); px.push(78)
+    }
+    let enc = image.webp_encode(image.Image { w: 32, h: 1, pixels: px.clone() })?
+    let dec = image.decode(enc.view_of(), image.Caps.default())?
+    assert dec.w == 32 && dec.h == 1 && std.bytes.eq(dec.pixels.view_of(), px.view_of())
+}
+
+test "WebP color indexing round-trips palette sizes across odd widths" {
+    let sizes: [u32; 8] = [1, 2, 3, 4, 5, 16, 17, 256]
+    let widths: [u32; 6] = [1, 3, 7, 9, 17, 33]
+    for si in 0..8u64 {
+        let n = sizes[si]
+        let nu = n.to_u64()
+        for wi in 0..6u64 {
+            let w = widths[wi]
+            let wu = w.to_u64()
+            let need = if n > 16u32 { nu * 2u64 } else { nu }
+            let rows = (need + wu - 1u64) / wu
+            let h = rows.to_u32()
+            let count = wu * h.to_u64()
+            let px: Vec<u8> = Vec.with_capacity_u8(count * 4u64)
+            for p in 0..count {
+                let ci = (p % nu).to_u32()
+                px.push(ci.to_u8())
+                px.push(((ci * 37u32 + 64u32) & 255u32).to_u8())
+                px.push(((ci * 91u32 + 13u32) & 255u32).to_u8())
+                px.push(255u8)
+            }
+            let enc = image.webp_encode(image.Image { w: w, h: h, pixels: px.clone() })?
+            let dec = image.decode(enc, image.Caps.default())?
+            assert dec.w == w && dec.h == h && std.bytes.eq(dec.pixels, px)
+            if n <= 16u32 || nu * 2u64 <= count {
+                assert (enc[25] & 7u8) == 7u8
+            }
+        }
+    }
+    let w257: u32 = 32u32
+    let h257: u32 = 16u32
+    let px257: Vec<u8> = Vec.with_capacity_u8(w257.to_u64() * h257.to_u64() * 4u64)
+    for y in 0..h257 {
+        for x in 0..w257 {
+            let ci = (y * w257 + x) % 257u32
+            px257.push((ci & 255u32).to_u8())
+            px257.push((ci >> 8).to_u8())
+            px257.push(((ci * 13u32 + 7u32) & 255u32).to_u8())
+            px257.push(255u8)
+        }
+    }
+    let enc257 = image.webp_encode(image.Image { w: w257, h: h257, pixels: px257.clone() })?
+    let dec257 = image.decode(enc257, image.Caps.default())?
+    assert dec257.w == w257 && dec257.h == h257 && std.bytes.eq(dec257.pixels, px257)
+    assert (enc257[25] & 7u8) != 7u8
+}
+
+test "WebP color indexing rejects a 17-color 17x1 image" {
+    let px: Vec<u8> = Vec.with_capacity_u8(17 * 4)
+    for ci in 0..17u32 {
+        px.push(ci.to_u8())
+        px.push(((ci * 37u32 + 64u32) & 255u32).to_u8())
+        px.push(0u8)
+        px.push(255u8)
+    }
+    let enc = image.webp_encode(image.Image { w: 17, h: 1, pixels: px.clone() })?
+    let dec = image.decode(enc, image.Caps.default())?
+    assert dec.w == 17 && dec.h == 1 && std.bytes.eq(dec.pixels, px)
+    assert (enc[25] & 7u8) != 7u8
+}
+
+test "WebP color indexing preserves alpha and hidden RGB palette entries" {
+    let pal: [u8; 16] = [
+        0, 0, 0, 0,
+        9, 88, 201, 0,
+        10, 20, 30, 128,
+        200, 210, 220, 255,
+    ]
+    let w: u32 = 9u32
+    let h: u32 = 4u32
+    let count = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity_u8(count * 4u64)
+    for p in 0..count {
+        let ci = (p % 4u64) * 4u64
+        px.push(pal[ci])
+        px.push(pal[ci + 1u64])
+        px.push(pal[ci + 2u64])
+        px.push(pal[ci + 3u64])
+    }
+    let enc = image.webp_encode(image.Image { w: w, h: h, pixels: px.clone() })?
+    let dec = image.decode(enc, image.Caps.default())?
+    assert dec.w == w && dec.h == h && std.bytes.eq(dec.pixels, px)
+    assert (enc[25] & 7u8) == 7u8
+    assert (enc[24] & 0x10u8) != 0u8
+
+    let opaque_pal: [u8; 16] = [
+        0, 0, 0, 255,
+        9, 88, 201, 255,
+        10, 20, 30, 255,
+        200, 210, 220, 255,
+    ]
+    let opaque_px: Vec<u8> = Vec.with_capacity_u8(count * 4u64)
+    for p in 0..count {
+        let ci = (p % 4u64) * 4u64
+        opaque_px.push(opaque_pal[ci])
+        opaque_px.push(opaque_pal[ci + 1u64])
+        opaque_px.push(opaque_pal[ci + 2u64])
+        opaque_px.push(opaque_pal[ci + 3u64])
+    }
+    let opaque_enc = image.webp_encode(image.Image { w: w, h: h, pixels: opaque_px.clone() })?
+    let opaque_dec = image.decode(opaque_enc, image.Caps.default())?
+    assert opaque_dec.w == w && opaque_dec.h == h && std.bytes.eq(opaque_dec.pixels, opaque_px)
+    assert (opaque_enc[25] & 7u8) == 7u8
+    assert (opaque_enc[24] & 0x10u8) == 0u8
+}
+
+test "WebP color indexing keeps a repeating five-color tile compact" {
+    let w: u32 = 256u32
+    let h: u32 = 64u32
+    let pal: [u8; 20] = [
+        10, 20, 30, 255,
+        200, 10, 50, 255,
+        3, 180, 90, 255,
+        120, 60, 240, 255,
+        250, 230, 40, 255,
+    ]
+    let px: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            let tx = x % 32u32
+            let ty = y % 16u32
+            let ci = (((tx / 16u32) + (ty / 4u32)) % 5u32).to_u64() * 4u64
+            px.push(pal[ci])
+            px.push(pal[ci + 1u64])
+            px.push(pal[ci + 2u64])
+            px.push(pal[ci + 3u64])
+        }
+    }
+    let enc = image.webp_encode(image.Image { w: w, h: h, pixels: px.clone() })?
+    let dec = image.decode(enc, image.Caps.default())?
+    assert dec.w == w && dec.h == h && std.bytes.eq(dec.pixels, px)
+    assert (enc[25] & 7u8) == 7u8
+    assert enc.len() < 1024u64
+}
+
+test "WebP color indexing SIMD run skips round-trip across packing widths" {
+    let px0: Vec<u8> = Vec.with_capacity_u8(25u64 * 4u64 * 4u64)
+    for y in 0..4u32 {
+        for x in 0..25u32 {
+            let ci: u32 = if y == 0u32 {
+                if x < 5u32 { 0u32 } else { 1u32 }
+            } else if y == 1u32 {
+                if x < 12u32 { 2u32 } else { 3u32 }
+            } else if y == 2u32 {
+                if x < 10u32 { 4u32 } else { 5u32 }
+            } else {
+                6u32 + (x % 11u32)
+            }
+            px0.push(ci.to_u8())
+            px0.push(((ci * 37u32 + 64u32) & 255u32).to_u8())
+            px0.push(((ci * 91u32 + 13u32) & 255u32).to_u8())
+            px0.push(255u8)
+        }
+    }
+    let enc0 = image.webp_encode(image.Image { w: 25, h: 4, pixels: px0.clone() })?
+    let dec0 = image.decode(enc0, image.Caps.default())?
+    assert dec0.w == 25 && dec0.h == 4 && std.bytes.eq(dec0.pixels, px0)
+    assert (enc0[25] & 7u8) == 7u8
+
+    let px2: Vec<u8> = Vec.with_capacity_u8(27u64 * 4u64 * 4u64)
+    for _ in 0..4u32 {
+        for x in 0..27u32 {
+            let ci: u32 = if x == 0u32 { 0u32 } else if x < 13u32 { 1u32 } else if x < 25u32 { 2u32 } else { 3u32 }
+            px2.push(ci.to_u8())
+            px2.push(((ci * 37u32 + 64u32) & 255u32).to_u8())
+            px2.push(((ci * 91u32 + 13u32) & 255u32).to_u8())
+            px2.push(255u8)
+        }
+    }
+    let enc2 = image.webp_encode(image.Image { w: 27, h: 4, pixels: px2.clone() })?
+    let dec2 = image.decode(enc2, image.Caps.default())?
+    assert dec2.w == 27 && dec2.h == 4 && std.bytes.eq(dec2.pixels, px2)
+    assert (enc2[25] & 7u8) == 7u8
+
+    let px3: Vec<u8> = Vec.with_capacity_u8(29u64 * 4u64 * 4u64)
+    for _ in 0..4u32 {
+        for x in 0..29u32 {
+            let ci: u32 = if x < 12u32 || x >= 24u32 { 0u32 } else { 1u32 }
+            px3.push(ci.to_u8())
+            px3.push(((ci * 37u32 + 64u32) & 255u32).to_u8())
+            px3.push(((ci * 91u32 + 13u32) & 255u32).to_u8())
+            px3.push(255u8)
+        }
+    }
+    let enc3 = image.webp_encode(image.Image { w: 29, h: 4, pixels: px3.clone() })?
+    let dec3 = image.decode(enc3, image.Caps.default())?
+    assert dec3.w == 29 && dec3.h == 4 && std.bytes.eq(dec3.pixels, px3)
+    assert (enc3[25] & 7u8) == 7u8
+}
+
+test "WebP color indexing handles transparent black collisions and density edges" {
+    let collide: Vec<u8> = Vec.with_capacity_u8(16u64 * 2u64 * 4u64)
+    for p in 0..32u64 {
+        if p == 0u64 {
+            collide.push(0xe9u8)
+            collide.push(0u8)
+            collide.push(0u8)
+            collide.push(0u8)
+        } else if p == 16u64 {
+            collide.push(0u8)
+            collide.push(0u8)
+            collide.push(0u8)
+            collide.push(0u8)
+        } else {
+            collide.push(10u8)
+            collide.push(20u8)
+            collide.push(30u8)
+            collide.push(255u8)
+        }
+    }
+    let enc = image.webp_encode(image.Image { w: 16, h: 2, pixels: collide.clone() })?
+    let dec = image.decode(enc, image.Caps.default())?
+    assert dec.w == 16 && dec.h == 2 && std.bytes.eq(dec.pixels, collide)
+    assert (enc[25] & 7u8) == 7u8
+    assert (enc[24] & 0x10u8) != 0u8
+
+    let edge17: Vec<u8> = Vec.with_capacity_u8(34u64 * 4u64)
+    for x in 0..34u32 {
+        let ci = x / 2u32
+        edge17.push(ci.to_u8())
+        edge17.push(((ci * 37u32 + 64u32) & 255u32).to_u8())
+        edge17.push(((ci * 91u32 + 13u32) & 255u32).to_u8())
+        edge17.push(255u8)
+    }
+    let enc17 = image.webp_encode(image.Image { w: 34, h: 1, pixels: edge17.clone() })?
+    let dec17 = image.decode(enc17, image.Caps.default())?
+    assert dec17.w == 34 && dec17.h == 1 && std.bytes.eq(dec17.pixels, edge17)
+    assert (enc17[25] & 7u8) == 7u8
+
+    let edge256: Vec<u8> = Vec.with_capacity_u8(511u64 * 4u64)
+    for x in 0..511u32 {
+        let ci = x % 256u32
+        edge256.push(ci.to_u8())
+        edge256.push(((ci * 37u32 + 64u32) & 255u32).to_u8())
+        edge256.push(((ci * 91u32 + 13u32) & 255u32).to_u8())
+        edge256.push(255u8)
+    }
+    let enc256 = image.webp_encode(image.Image { w: 511, h: 1, pixels: edge256.clone() })?
+    let dec256 = image.decode(enc256, image.Caps.default())?
+    assert dec256.w == 511 && dec256.h == 1 && std.bytes.eq(dec256.pixels, edge256)
+    assert (enc256[25] & 7u8) != 7u8
+}
+
+test "WebP color indexing skips large grayscale and constant-RGB masks" {
+    let gray: Vec<u8> = Vec.with_capacity_u8(32u64 * 4u64 * 4u64)
+    for p in 0..128u64 {
+        let v = (p % 64u64).to_u8()
+        gray.push(v)
+        gray.push(v)
+        gray.push(v)
+        gray.push(200u8)
+    }
+    let gray_enc = image.webp_encode(image.Image { w: 32, h: 4, pixels: gray.clone() })?
+    let gray_dec = image.decode(gray_enc, image.Caps.default())?
+    assert gray_dec.w == 32 && gray_dec.h == 4 && std.bytes.eq(gray_dec.pixels, gray)
+    assert (gray_enc[25] & 7u8) != 7u8
+
+    let mask: Vec<u8> = Vec.with_capacity_u8(32u64 * 4u64 * 4u64)
+    for p in 0..128u64 {
+        let a = (p % 64u64).to_u8()
+        mask.push(42u8)
+        mask.push(99u8)
+        mask.push(180u8)
+        mask.push(a)
+    }
+    let mask_enc = image.webp_encode(image.Image { w: 32, h: 4, pixels: mask.clone() })?
+    let mask_dec = image.decode(mask_enc, image.Caps.default())?
+    assert mask_dec.w == 32 && mask_dec.h == 4 && std.bytes.eq(mask_dec.pixels, mask)
+    assert (mask_enc[25] & 7u8) != 7u8
+
+    let small: Vec<u8> = Vec.with_capacity_u8(32u64 * 4u64 * 4u64)
+    for p in 0..128u64 {
+        let v = ((p % 4u64) * 60u64).to_u8()
+        small.push(v)
+        small.push(v)
+        small.push(v)
+        small.push(255u8)
+    }
+    let small_enc = image.webp_encode(image.Image { w: 32, h: 4, pixels: small.clone() })?
+    let small_dec = image.decode(small_enc, image.Caps.default())?
+    assert small_dec.w == 32 && small_dec.h == 4 && std.bytes.eq(small_dec.pixels, small)
+    assert (small_enc[25] & 7u8) == 7u8
+}
+
+priv fn webp_tiled_rgba(
+    w: u32, h: u32, tw: u32, th: u32, period: u64, pal: u32, alpha: bool, seed: u64,
+) -> Vec<u8> {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let count = if period > 0 { period } else { tw.to_u64() * th.to_u64() }
+    let palette: Vec<u32> = Vec.with_capacity(pal.to_u64())
+    for _ in 0..pal { palette.push(rng.next().to_u32() | 0xff00_0000u32) }
+    let pat: Vec<u32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let v = if pal > 0 { palette[rng.below(pal.to_u64())] } else { rng.next().to_u32() }
+        pat.push(if alpha { v } else { v | 0xff00_0000u32 })
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        let row = y.to_u64() * w.to_u64()
+        let ty = (y % th).to_u64() * tw.to_u64()
+        for x in 0..w {
+            let idx = if period > 0 { (row + x.to_u64()) % period } else { ty + (x % tw).to_u64() }
+            let c = pat[idx]
+            out.push((c & 255).to_u8())
+            out.push(((c >> 8) & 255).to_u8())
+            out.push(((c >> 16) & 255).to_u8())
+            out.push((c >> 24).to_u8())
+        }
+    }
+    out
+}
+
+test "WebP encoder keeps LZ77 on repeated images at non-aligned sizes and skips noise" {
+    // (w, h, tw, th, period_1d, palette_size, vary_alpha, max_encoded_bytes)
+    let cases: [(u32, u32, u32, u32, u64, u32, bool, u64); 10] = [
+        (256, 264, 256, 32, 0, 0, false, 40_000),
+        (300, 256, 300, 32, 0, 0, false, 45_000),
+        (256, 264, 64, 64, 0, 0, false, 25_000),
+        (2049, 64, 2049, 1, 0, 0, false, 25_000),
+        (1921, 100, 1921, 2, 0, 0, false, 30_000),
+        (256, 264, 32, 264, 0, 0, false, 40_000),
+        (16_384, 5, 1, 1, 4097, 0, false, 40_000),
+        (256, 264, 256, 32, 0, 200, false, 16_000),
+        (256, 264, 256, 32, 0, 0, true, 50_000),
+        (5, 16_384, 1, 1, 10_245, 0, false, 45_000),
+    ]
+    for i in 0..10u64 {
+        let (w, h, tw, th, period, pal, alpha, limit) = cases[i]
+        let px = webp_tiled_rgba(w, h, tw, th, period, pal, alpha, 0x5861u64 + i)
+        let enc = image.webp_encode(image.Image { w, h, pixels: px.clone() })?
+        assert enc.len() < limit
+        let dec = image.decode(enc, image.Caps.default())?
+        assert dec.w == w && dec.h == h && std.bytes.eq(dec.pixels, px)
+    }
+    // Pure noise and noise with one isolated 64-pixel-wide flat patch (inside
+    // the first probe window) stay on the literal-only path.
+    let noise = webp_tiled_rgba(256, 264, 256, 264, 0, 0, false, 0x9911u64)
+    let noise_enc = image.webp_encode(image.Image { w: 256, h: 264, pixels: noise.clone() })?
+    assert noise_enc.len() >= 256 * 264 * 3
+    let patched = noise
+    for y in 52..54u64 {
+        for x in 0..64u64 {
+            let p = (y * 256 + x) * 4
+            patched[p] = 0x11u8; patched[p + 1] = 0x22u8
+            patched[p + 2] = 0x33u8; patched[p + 3] = 255u8
+        }
+    }
+    let patched_enc = image.webp_encode(image.Image { w: 256, h: 264, pixels: patched })?
+    assert patched_enc.len() + 64 > noise_enc.len()
+}
+
+test "entropy.canonical returns None for invalid bounds or too many live symbols" {
+    assert image.entropy.canonical([0u32; 281], 15) is .None
+    assert image.entropy.canonical([1u32], 0) is .None
+    assert image.entropy.canonical([1u32, 1u32], 16) is .None
+    assert image.entropy.canonical([1u32, 1u32], 32) is .None
+    assert image.entropy.canonical([1u32; 3], 1) is .None
+    assert image.entropy.canonical([1u32; 5], 2) is .None
+    assert image.entropy.canonical([1u32, 0u32, 1u32, 0u32, 1u32], 2) is .Some(_)
+}

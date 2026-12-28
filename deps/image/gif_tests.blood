@@ -1,0 +1,547 @@
+namespace image.tests
+
+priv fn gif_literal(width: u32, height: u32, left: u32, top: u32, frame_w: u32, frame_h: u32, interlaced: bool, transparent: bool, indices: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(128)
+    out.push_bytes(b"GIF89a")
+    out.push(width.to_u8())
+    out.push((width >> 8).to_u8())
+    out.push(height.to_u8())
+    out.push((height >> 8).to_u8())
+    out.push(0x80)
+    out.push(0)
+    out.push(0)
+    out.push_bytes(b"\x00\x00\x00\xff\xff\xff")
+    if transparent { out.push_bytes(b"\x21\xf9\x04\x01\x00\x00\x00\x00") }
+    out.push(0x2c)
+    for value in [left, top, frame_w, frame_h] {
+        out.push(value.to_u8())
+        out.push((value >> 8).to_u8())
+    }
+    out.push(if interlaced { 0x40 } else { 0 })
+    out.push(8)
+    let codes: Vec<u32> = [256]
+    for index in indices { codes.push(index.to_u32()) }
+    codes.push(257)
+    let packed: Vec<u8> = Vec.with_capacity_u8((codes.len() * 9 + 7) / 8)
+    for _ in 0..(codes.len() * 9 + 7) / 8 { packed.push(0) }
+    let bit: u64 = 0
+    for code in codes {
+        for i in 0..9u32 {
+            if (code >> i) & 1 != 0 { packed[bit / 8] = packed[bit / 8] | (1u32 << (bit % 8).to_u32()).to_u8() }
+            bit += 1
+        }
+    }
+    out.push(packed.len().to_u8())
+    out.push_bytes(packed)
+    out.push(0)
+    out.push(0x3b)
+    out
+}
+
+pub fn gif_special() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(48)
+    out.push_bytes(b"GIF89a\x03\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff")
+    out.push_bytes(b"\x2c\x00\x00\x00\x00\x03\x00\x01\x00\x00\x02\x02\x84\x0b\x00\x3b")
+    out
+}
+
+pub fn gif_outcome(bytes: [u8]) -> Result<image.Image, image.Error> {
+    try { .Ok(image.decode(bytes, image.Caps.default())?) } catch { err => .Err(err) }
+}
+
+test "GIF composites the first frame onto a transparent canvas" {
+    let bytes = gif_literal(4, 4, 1, 1, 2, 2, false, true, [0, 1, 1, 0])
+    let decoded = image.decode(bytes, image.Caps.default())?
+    assert decoded.w == 4 && decoded.h == 4 && decoded.pixels.len() == 64
+    for y in 0..4u32 {
+        for x in 0..4u32 {
+            let at = (y * 4 + x).to_u64() * 4
+            if x >= 1 && x < 3 && y >= 1 && y < 3 {
+                let index = (y - 1) * 2 + x - 1
+                assert decoded.pixels[at + 3] == if index == 0 || index == 3 { 0 } else { 255 }
+                if index == 1 || index == 2 {
+                    assert decoded.pixels[at] == 255 && decoded.pixels[at + 1] == 255
+                    assert decoded.pixels[at + 2] == 255 && decoded.pixels[at + 3] == 255
+                }
+            } else {
+                assert decoded.pixels[at] == 0 && decoded.pixels[at + 1] == 0
+                assert decoded.pixels[at + 2] == 0 && decoded.pixels[at + 3] == 0
+            }
+        }
+    }
+}
+
+test "GIF deinterlaces first-frame rows" {
+    let bytes = gif_literal(1, 6, 0, 0, 1, 6, true, true, [0, 1, 1, 0, 0, 1])
+    let decoded = image.decode(bytes, image.Caps.default())?
+    let alpha = [0u8, 0, 255, 0, 255, 255]
+    for y in 0..6u32 { assert decoded.pixels[y.to_u64() * 4 + 3] == alpha[y] }
+}
+
+test "GIF LZW handles one-bit minimum code streams" {
+    let bytes = b"GIF89a\x04\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x04\x00\x01\x00\x00\x01\x02\x12\x32\x00\x3b"
+    let decoded = image.decode(bytes, image.Caps.default())?
+    assert std.bytes.eq(decoded.pixels, b"\x00\x00\x00\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff")
+}
+
+test "GIF LZW handles the previous-code special case and rejects bombs" {
+    let decoded = image.decode(gif_special(), image.Caps.default())?
+    assert std.bytes.eq(decoded.pixels, b"\x00\x00\x00\xff\x00\x00\x00\xff\x00\x00\x00\xff")
+    let truncated = gif_special()
+    truncated.truncate(truncated.len() - 3)
+    assert gif_outcome(truncated) is .Err(.Malformed)
+    let oversized = gif_special()
+    oversized[26] = 4
+    assert gif_outcome(oversized) is .Err(.Malformed)
+    let bounded = image.decode(gif_literal(1, 1, 0, 0, 1, 1, false, false, [0, 0, 0]), image.Caps.default())?
+    assert std.bytes.eq(bounded.pixels, b"\x00\x00\x00\xff")
+}
+
+test "GIF rejects excessive decode allocation before LZW" {
+    let huge = gif_special()
+    huge[6] = 0xff
+    huge[7] = 0xff
+    huge[8] = 0xff
+    huge[9] = 0xff
+    let result: Result<image.Image, image.Error> = try {
+        .Ok(image.decode(huge, image.Caps { max_pixels: 0xffffffff })?)
+    } catch { err => .Err(err) }
+    assert result is .Err(.PixelLimit { w: 65535, h: 65535 })
+}
+
+test "GIF chunk budget saturates instead of overflowing" {
+    let decoded = image.decode(gif_special(), image.Caps { max_chunks: 0xffffffffffffffff })?
+    assert decoded.pixels.len() == 12
+}
+
+test "GIF enforces canvas and chunk caps" {
+    let capped: Result<image.Image, image.Error> = try {
+        .Ok(image.decode(gif_special(), image.Caps { max_pixels: 2 })?)
+    } catch { err => .Err(err) }
+    assert capped is .Err(.PixelLimit { w: 3, h: 1 })
+    let chunks: Result<image.Image, image.Error> = try {
+        .Ok(image.decode(gif_special(), image.Caps { max_chunks: 0 })?)
+    } catch { err => .Err(err) }
+    assert chunks is .Err(.Malformed)
+}
+
+priv fn gif_palette_bits(entries: u32) -> u8 {
+    match entries {
+        2 => 0,
+        4 => 1,
+        8 => 2,
+        16 => 3,
+        32 => 4,
+        64 => 5,
+        128 => 6,
+        256 => 7,
+        _ => 0,
+    }
+}
+
+priv fn gif_word(mut out: Vec<u8>, value: u32) {
+    out.push(value.to_u8())
+    out.push((value >> 8).to_u8())
+}
+
+priv fn gif_begin(mut out: Vec<u8>, width: u32, height: u32, palette: [u8]) {
+    out.push_bytes(b"GIF89a")
+    gif_word(mut out, width)
+    gif_word(mut out, height)
+    let entries = palette.len() / 3
+    out.push(if entries > 0 { 0x80 | gif_palette_bits(entries.to_u32()) } else { 0 })
+    out.push(0)
+    out.push(0)
+    if entries > 0 { out.push_bytes(palette) }
+}
+
+priv fn gif_control(mut out: Vec<u8>, disposal: u8, delay_cs: u32, transparent: i32) {
+    out.push(0x21)
+    out.push(0xf9)
+    out.push(4)
+    let flags: u8 = if transparent >= 0 { (disposal << 2) | 1 } else { disposal << 2 }
+    out.push(flags)
+    gif_word(mut out, delay_cs)
+    out.push(if transparent >= 0 { transparent.to_u8() } else { 0 })
+    out.push(0)
+}
+
+priv fn gif_loop(mut out: Vec<u8>, count: u32) {
+    out.push_bytes(b"\x21\xff\x0bNETSCAPE2.0\x03\x01")
+    gif_word(mut out, count)
+    out.push(0)
+}
+
+priv fn gif_put_code(mut out: Vec<u8>, mut acc: u32, mut have: u32, code: u32, width: u32) {
+    acc |= code << have
+    have += width
+    while have >= 8 {
+        out.push((acc & 0xff).to_u8())
+        acc >>= 8
+        have -= 8
+    }
+}
+
+priv fn gif_pack(indices: [u8], min_code: u8) -> Vec<u8> {
+    let clear = 1u32 << min_code.to_u32()
+    let end = clear + 1
+    let out: Vec<u8> = Vec.with_capacity_u8(indices.len + 8)
+    let acc: u32 = 0
+    let have: u32 = 0
+    let width = min_code.to_u32() + 1
+    let next = end + 1
+    let previous = false
+    gif_put_code(mut out, mut acc, mut have, clear, width)
+    for index in indices {
+        gif_put_code(mut out, mut acc, mut have, index.to_u32(), width)
+        if previous {
+            next += 1
+            if next >= 1u32 << width && width < 12 { width += 1 }
+        }
+        previous = true
+    }
+    gif_put_code(mut out, mut acc, mut have, end, width)
+    if have > 0 { out.push((acc & 0xff).to_u8()) }
+    out
+}
+
+priv fn gif_write_image(
+    mut out: Vec<u8>,
+    left: u32,
+    top: u32,
+    frame_w: u32,
+    frame_h: u32,
+    interlaced: bool,
+    local: [u8],
+    min_code: u8,
+    indices: [u8],
+) {
+    out.push(0x2c)
+    gif_word(mut out, left)
+    gif_word(mut out, top)
+    gif_word(mut out, frame_w)
+    gif_word(mut out, frame_h)
+    let entries = local.len() / 3
+    let flags: u8 = (if interlaced { 0x40 } else { 0 })
+        | (if entries > 0 { 0x80 | gif_palette_bits(entries.to_u32()) } else { 0 })
+    out.push(flags)
+    if entries > 0 { out.push_bytes(local) }
+    out.push(min_code)
+    let packed = gif_pack(indices, min_code)
+    let at: u64 = 0
+    while at < packed.len() {
+        let take = if packed.len() - at > 255 { 255 } else { packed.len() - at }
+        out.push(take.to_u8())
+        out.push_bytes(packed.view_of()[at..at + take])
+        at += take
+    }
+    out.push(0)
+}
+
+priv fn gif_end(mut out: Vec<u8>) {
+    out.push(0x3b)
+}
+
+test "GIF animation composites frames with delays and loop count" {
+    let out: Vec<u8> = Vec.with_capacity_u8(160)
+    gif_begin(mut out, 2, 2, [255, 0, 0, 0, 0, 255])
+    gif_loop(mut out, 3)
+    gif_control(mut out, 1, 5, -1)
+    gif_write_image(mut out, 0, 0, 2, 2, false, [], 2, [0, 0, 0, 0])
+    gif_control(mut out, 1, 2, -1)
+    gif_write_image(mut out, 1, 1, 1, 1, false, [], 2, [1])
+    gif_end(mut out)
+    let reader = image.gif_open(out, image.Caps.default())?
+    let .Some(first) = image.gif_next(out, mut reader)? else { assert false; return }
+    assert reader.frame().w == 2 && reader.frame().h == 2 && reader.frame().pixels.len() == 16
+    assert first.delay_ms == 50 && first.disposal is .Keep
+    for i in 0..4u64 {
+        assert reader.frame.pixels[i * 4] == 255 && reader.frame.pixels[i * 4 + 1] == 0
+        assert reader.frame.pixels[i * 4 + 2] == 0 && reader.frame.pixels[i * 4 + 3] == 255
+    }
+    assert reader.loop_count() == .Some(3)
+    let .Some(second) = image.gif_next(out, mut reader)? else { assert false; return }
+    assert second.delay_ms == 20
+    assert reader.frame().pixels[12] == 0 && reader.frame().pixels[13] == 0
+    assert reader.frame().pixels[14] == 255 && reader.frame().pixels[15] == 255
+    assert reader.frame.pixels[0] == 255 && reader.frame.pixels[3] == 255
+    assert image.gif_next(out, mut reader)? is .None
+}
+
+test "GIF animation restores the background in a disposed rectangle" {
+    let out: Vec<u8> = Vec.with_capacity_u8(160)
+    gif_begin(mut out, 2, 2, [255, 0, 0, 0, 0, 255])
+    gif_control(mut out, 2, 0, -1)
+    gif_write_image(mut out, 0, 0, 1, 1, false, [], 2, [0])
+    gif_control(mut out, 1, 0, -1)
+    gif_write_image(mut out, 1, 1, 1, 1, false, [], 2, [1])
+    gif_end(mut out)
+    let reader = image.gif_open(out, image.Caps.default())?
+    let .Some(_) = image.gif_next(out, mut reader)? else { assert false; return }
+    assert reader.frame.pixels[0] == 255 && reader.frame.pixels[3] == 255
+    let .Some(_) = image.gif_next(out, mut reader)? else { assert false; return }
+    assert reader.frame.pixels[0] == 255 && reader.frame.pixels[1] == 0
+    assert reader.frame.pixels[2] == 0 && reader.frame.pixels[3] == 255
+    assert reader.frame.pixels[12] == 0 && reader.frame.pixels[13] == 0
+    assert reader.frame.pixels[14] == 255 && reader.frame.pixels[15] == 255
+}
+
+test "GIF animation restores the previous canvas for a previous disposal" {
+    let out: Vec<u8> = Vec.with_capacity_u8(192)
+    gif_begin(mut out, 2, 2, [255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 0, 0])
+    gif_control(mut out, 1, 0, -1)
+    gif_write_image(mut out, 0, 0, 1, 1, false, [], 2, [0])
+    gif_control(mut out, 3, 0, -1)
+    gif_write_image(mut out, 1, 0, 1, 1, false, [], 2, [1])
+    gif_control(mut out, 1, 0, -1)
+    gif_write_image(mut out, 0, 1, 1, 1, false, [], 2, [2])
+    gif_end(mut out)
+    let reader = image.gif_open(out, image.Caps.default())?
+    let .Some(_) = image.gif_next(out, mut reader)? else { assert false; return }
+    let .Some(_) = image.gif_next(out, mut reader)? else { assert false; return }
+    assert reader.frame.pixels[4] == 0 && reader.frame.pixels[5] == 0
+    assert reader.frame.pixels[6] == 255 && reader.frame.pixels[7] == 255
+    let .Some(_) = image.gif_next(out, mut reader)? else { assert false; return }
+    assert reader.frame.pixels[4] == 255 && reader.frame.pixels[7] == 255
+    assert reader.frame.pixels[0] == 255 && reader.frame.pixels[3] == 255
+    assert reader.frame.pixels[8] == 0 && reader.frame.pixels[9] == 255
+    assert reader.frame.pixels[10] == 0 && reader.frame.pixels[11] == 255
+}
+
+test "GIF animation uses a local palette and clips a frame past the canvas" {
+    let out: Vec<u8> = Vec.with_capacity_u8(224)
+    gif_begin(mut out, 2, 2, [255, 0, 0, 0, 0, 255])
+    gif_control(mut out, 1, 0, -1)
+    gif_write_image(mut out, 0, 0, 2, 2, false, [], 2, [0, 1, 1, 0])
+    gif_control(mut out, 1, 0, -1)
+    gif_write_image(mut out, 0, 0, 1, 1, false, [0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 0, 255], 2, [0])
+    gif_control(mut out, 1, 0, -1)
+    gif_write_image(mut out, 1, 1, 4, 4, false, [], 2, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+    gif_end(mut out)
+    let reader = image.gif_open(out, image.Caps.default())?
+    let .Some(_) = image.gif_next(out, mut reader)? else { assert false; return }
+    let .Some(_) = image.gif_next(out, mut reader)? else { assert false; return }
+    assert reader.frame.pixels[0] == 0 && reader.frame.pixels[1] == 255
+    assert reader.frame.pixels[2] == 0 && reader.frame.pixels[3] == 255
+    let .Some(_) = image.gif_next(out, mut reader)? else { assert false; return }
+    assert reader.frame.pixels[0] == 0 && reader.frame.pixels[1] == 255
+    assert reader.frame.pixels[12] == 0 && reader.frame.pixels[13] == 0
+    assert reader.frame.pixels[14] == 255 && reader.frame.pixels[15] == 255
+}
+
+test "GIF animation bounds one frame's pixels before reading its data" {
+    let out: Vec<u8> = Vec.with_capacity_u8(128)
+    gif_begin(mut out, 1, 1, [0, 0, 0, 255, 255, 255])
+    gif_control(mut out, 1, 0, -1)
+    gif_write_image(mut out, 0, 0, 1, 1, false, [], 2, [0])
+    gif_control(mut out, 1, 0, -1)
+    gif_write_image(mut out, 0, 0, 1000, 1000, false, [], 2, [])
+    gif_end(mut out)
+    let reader = image.gif_open(out, image.Caps { max_pixels: 100_000 })?
+    let .Some(_) = image.gif_next(out, mut reader)? else { assert false; return }
+    let outcome: Result<Option<image.GifFrame>, image.Error> = try {
+        .Ok(image.gif_next(out, mut reader)?)
+    } catch { err => .Err(err) }
+    assert outcome is .Err(.PixelLimit { w: 1000, h: 1000 })
+}
+
+test "GIF rejects an image sub-block that runs past the stream" {
+    let broken = gif_special()
+    broken[24] = 250
+    assert gif_outcome(broken) is .Err(.Malformed)
+}
+
+test "GIF LZW widens codes through a full 4096-entry table" {
+    let palette = [0u8; 768]
+    let i: u64 = 0
+    while i < 768 {
+        palette[i] = (i * 37 + 11).to_u8()
+        i += 1
+    }
+    let indices: Vec<u8> = std.rand.stream_bytes(1u64, 4096)
+    let out: Vec<u8> = Vec.with_capacity_u8(8192)
+    gif_begin(mut out, 64, 64, palette)
+    gif_write_image(mut out, 0, 0, 64, 64, false, [], 8, indices.view_of())
+    gif_end(mut out)
+    let decoded = image.decode(out, image.Caps.default())?
+    assert decoded.pixels.len() == 16_384
+    for p in 0..4096u64 {
+        let index = indices[p].to_u64()
+        let at = p * 4
+        assert decoded.pixels[at] == palette[index * 3]
+        assert decoded.pixels[at + 1] == palette[index * 3 + 1]
+        assert decoded.pixels[at + 2] == palette[index * 3 + 2]
+        assert decoded.pixels[at + 3] == 255
+    }
+}
+
+test "GIF disposal never turns an RGB canvas transparent on a later local palette" {
+    let data: Vec<u8> = []
+    gif_begin(mut data, 2, 1, [30, 60, 90, 120, 180, 240])
+    gif_write_image(mut data, 0, 0, 2, 1, false, [], 2, [1, 1])
+    gif_control(mut data, 2, 4, 0)
+    gif_write_image(mut data, 0, 0, 1, 1, false, [42, 31, 17, 5, 4, 3], 2, [1])
+    gif_control(mut data, 1, 5, -1)
+    gif_write_image(mut data, 1, 0, 1, 1, false, [], 2, [0])
+    gif_end(mut data)
+    let r = image.gif_open(data, image.Caps.default())?
+    for _ in 0..3 { assert image.gif_next(data, mut r)? is .Some(_) }
+    assert r.frame.pixels == [42u8, 31, 17, 255, 30, 60, 90, 255]
+}
+
+test "GIF cursor rejects the wrong format and an incomplete trailer" {
+    let other = b"P6\n1 1\n255\nABC"
+    let opened: Result<image.GifReader, image.Error> = try {
+        .Ok(image.gif_open(other, image.Caps.default())?)
+    } catch { err => .Err(err) }
+    assert opened is .Err(.Unsupported)
+    let bytes = gif_special()
+    bytes.truncate(bytes.len() - 1)
+    assert gif_outcome(bytes) is .Err(.Malformed)
+}
+
+test "GIF decode_source rejects short and mismatched buffers while reader fields remain readable" {
+    let caps = image.Caps.default()
+    let data = gif_special()
+    let reader = image.gif_open(data.view_of(), caps)?
+    assert image.gif_next(data.view_of(), mut reader)? is .Some(_)
+    assert reader.frame.w > 0 && reader.frame.h > 0 && reader.loop_count is .None
+
+    let s1 = image.image_source(data.view_of(), caps)?
+    let r1: Result<image.Image, image.Error> = try {
+        .Ok(image.decode_source(b"GIF", move s1, caps, .Fancy)?)
+    } catch { err => .Err(err) }
+    assert r1 is .Err(.Malformed)
+
+    let zeros: Vec<u8> = Vec.filled(data.len(), 0u8)
+    let s2 = image.image_source(data.view_of(), caps)?
+    let r2: Result<image.Image, image.Error> = try {
+        .Ok(image.decode_source(zeros.view_of(), move s2, caps, .Fancy)?)
+    } catch { err => .Err(err) }
+    assert r2 is .Err(.Malformed)
+}
+
+test "GIF rejects empty sub-block stream and keeps first-frame out-of-range pixels" {
+    let empty_sub: Vec<u8> = []
+    empty_sub.push_bytes(b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff")
+    empty_sub.push_bytes(b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x00\x3b")
+    assert gif_outcome(empty_sub) is .Err(.Malformed)
+
+    let full = gif_literal(4, 1, 0, 0, 4, 1, false, false, [0, 1, 5, 255])
+    let d_full = image.decode(full, image.Caps.default())?
+    assert d_full.pixels == [
+        0u8, 0, 0, 255,
+        255, 255, 255, 255,
+        0, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+
+    // Offset first frame with non-black index 0 triggers filled_bg; OOB index 9 keeps fill.
+    let offset = gif_literal(4, 1, 1, 0, 2, 1, false, false, [1, 9])
+    offset[13] = 10; offset[14] = 20; offset[15] = 30
+    let d_off = image.decode(offset, image.Caps.default())?
+    assert d_off.pixels == [
+        10u8, 20, 30, 255,
+        255, 255, 255, 255,
+        10, 20, 30, 255,
+        10, 20, 30, 255,
+    ]
+}
+
+test "GIF reuses scratch across sub-block counts, shrinking frames, and truncates trailing phrase" {
+    // 2-pixel frame whose LZW payload is the 3-pixel special stream from gif_special().
+    let trunc = gif_special()
+    trunc[6] = 2; trunc[24] = 2
+    let d_trunc = image.decode(trunc, image.Caps.default())?
+    assert d_trunc.w == 2 && d_trunc.h == 1 && d_trunc.pixels.len() == 8
+
+    // 3-frame animation: multi sub-block (4x1), single sub-block (1x1), multi sub-block (2x1).
+    let raw4 = gif_literal(4, 1, 0, 0, 4, 1, false, false, [0, 1, 0, 1])
+    let pay4_len = raw4[30].to_u64()
+    let raw1 = gif_literal(4, 1, 0, 0, 1, 1, false, false, [1])
+    let pay1_len = raw1[30].to_u64()
+    let raw2 = gif_literal(4, 1, 2, 0, 2, 1, false, false, [1, 0])
+    let pay2_len = raw2[30].to_u64()
+    let anim: Vec<u8> = []
+    anim.push_bytes(raw4[0..19])
+    // Frame 1: split into two sub-blocks.
+    anim.push_bytes(raw4[19..30])
+    anim.push(2)
+    anim.push_bytes(raw4[31..33])
+    anim.push((pay4_len - 2).to_u8())
+    anim.push_bytes(raw4[33..31 + pay4_len])
+    anim.push(0)
+    // Frame 2: single sub-block, smaller frame (1x1).
+    anim.push_bytes(raw1[19..30])
+    anim.push(pay1_len.to_u8())
+    anim.push_bytes(raw1[31..31 + pay1_len])
+    anim.push(0)
+    // Frame 3: split into two sub-blocks, slightly larger (2x1).
+    anim.push_bytes(raw2[19..30])
+    anim.push(1)
+    anim.push(raw2[31])
+    anim.push((pay2_len - 1).to_u8())
+    anim.push_bytes(raw2[32..31 + pay2_len])
+    anim.push(0)
+    anim.push(0x3b)
+    let r = image.gif_open(anim, image.Caps.default())?
+    assert image.gif_next(anim, mut r)? is .Some(_)
+    assert r.frame.pixels == [0u8, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255]
+    assert image.gif_next(anim, mut r)? is .Some(_)
+    assert r.frame.pixels == [255u8, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255]
+    assert image.gif_next(anim, mut r)? is .Some(_)
+    assert r.frame.pixels == [255u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255]
+    assert image.gif_next(anim, mut r)? is .None
+}
+
+test "w25gif: Background disposal indexes global color table when frame has local color table" {
+    let data: Vec<u8> = [
+        // GIF89a header + LSD (1x1, GCT flag, 2 entries, bg=1, aspect=0)
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+        0x01, 0x00, 0x01, 0x00, 0x80, 0x01, 0x00,
+        // GCT: [0]=red, [1]=green
+        255, 0, 0, 0, 255, 0,
+        // Frame 1 GCE: disposal=2 (Background), no transparency
+        0x21, 0xf9, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00,
+        // Frame 1 descriptor: (0,0) 1x1, LCT flag, 2 entries
+        0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x80,
+        // Frame 1 LCT: [0]=blue, [1]=yellow
+        0, 0, 255, 255, 255, 0,
+        // Frame 1 LZW (min_code_size=2, 1 pixel = index 0)
+        0x02, 0x02, 0x44, 0x01, 0x00,
+        // Frame 2 GCE: disposal=0, transparent=0
+        0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00,
+        // Frame 2 descriptor: (0,0) 1x1, uses GCT
+        0x2c, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        // Frame 2 LZW (min_code_size=2, 1 pixel = index 0 transparent)
+        0x02, 0x02, 0x44, 0x01, 0x00,
+        // Trailer
+        0x3b,
+    ]
+    let r = image.gif_open(data, image.Caps.default())?
+    assert image.gif_next(data, mut r)? is .Some(_)
+    assert r.frame.pixels == [0u8, 0, 255, 255]
+    assert image.gif_next(data, mut r)? is .Some(_)
+    assert r.frame.pixels == [0u8, 255, 0, 255]
+}
+
+test "GIF out-of-range transparent index fills offset canvas with transparent black, not entry 0" {
+    let data: Vec<u8> = [
+        // GIF89a header, 2x2 logical screen, GCT 2 entries (0x80)
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+        0x02, 0x00, 0x02, 0x00, 0x80, 0x00, 0x00,
+        // GCT: [0]=opaque red, [1]=opaque blue
+        255, 0, 0, 0, 0, 255,
+        // GCE: disposal=0, transparent flag=1, transparent index=255 (outside 2-entry GCT)
+        0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0xff, 0x00,
+        // Image descriptor: offset (1, 1), 1x1
+        0x2c, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+        // LZW: min_code_size=2, 1 pixel = index 1 (blue)
+        0x02, 0x02, 0x4c, 0x01, 0x00,
+        // Trailer
+        0x3b,
+    ]
+    let decoded = image.decode(data, image.Caps.default())?
+    // Pixel (0, 0) stays transparent black instead of opaque red palette entry 0.
+    assert decoded.pixels[0] == 0u8 && decoded.pixels[1] == 0u8 && decoded.pixels[2] == 0u8 && decoded.pixels[3] == 0u8
+}

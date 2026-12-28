@@ -1,0 +1,572 @@
+namespace image.tests
+
+priv fn l6_hash(r: u8, g: u8, b: u8, a: u8) -> u64 {
+    ((r.to_u64() * 3) + (g.to_u64() * 5) + (b.to_u64() * 7) + (a.to_u64() * 11)) & 63
+}
+
+priv fn l6_pack(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (a.to_u32() << 24)
+}
+
+priv fn l6_ref_encode(w: u32, h: u32, pixels: [u8]) -> Vec<u8> {
+    let total = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity_u8(22 + total * 5)
+    out.push_bytes(b"qoif")
+    out.push((w >> 24).to_u8())
+    out.push((w >> 16).to_u8())
+    out.push((w >> 8).to_u8())
+    out.push(w.to_u8())
+    out.push((h >> 24).to_u8())
+    out.push((h >> 16).to_u8())
+    out.push((h >> 8).to_u8())
+    out.push(h.to_u8())
+    out.push(4)
+    out.push(0)
+    let index: [u32; 64] = [0; 64]
+    let pr: u8 = 0
+    let pg: u8 = 0
+    let pb: u8 = 0
+    let pa: u8 = 255
+    let run: u8 = 0
+    for i in 0..total {
+        let r = pixels[i * 4]
+        let g = pixels[i * 4 + 1]
+        let b = pixels[i * 4 + 2]
+        let a = pixels[i * 4 + 3]
+        if r == pr && g == pg && b == pb && a == pa {
+            run += 1
+            if run == 62 || i + 1 == total {
+                out.push(0xc0 | (run - 1))
+                run = 0
+            }
+        } else {
+            if run > 0 {
+                out.push(0xc0 | (run - 1))
+                run = 0
+            }
+            let pk = l6_pack(r, g, b, a)
+            let slot = l6_hash(r, g, b, a)
+            if index[slot] == pk {
+                out.push(slot.to_u8())
+            } else {
+                index[slot] = pk
+                if a != pa {
+                    out.push_bytes([0xffu8, r, g, b, a])
+                } else {
+                    let vr = r.wrapping_sub(pr)
+                    let vg = g.wrapping_sub(pg)
+                    let vb = b.wrapping_sub(pb)
+                    let dr = vr.wrapping_add(2)
+                    let dg = vg.wrapping_add(2)
+                    let db = vb.wrapping_add(2)
+                    if dr < 4 && dg < 4 && db < 4 {
+                        out.push(0x40 | (dr << 4) | (dg << 2) | db)
+                    } else {
+                        let lg = vg.wrapping_add(32)
+                        let vrg = vr.wrapping_sub(vg).wrapping_add(8)
+                        let vbg = vb.wrapping_sub(vg).wrapping_add(8)
+                        if lg < 64 && vrg < 16 && vbg < 16 {
+                            out.push(0x80 | lg)
+                            out.push((vrg << 4) | vbg)
+                        } else {
+                            out.push_bytes([0xfeu8, r, g, b])
+                        }
+                    }
+                }
+            }
+            pr = r; pg = g; pb = b; pa = a
+        }
+    }
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01")
+    out
+}
+
+priv fn l6_ref_decode(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 22 { return .None }
+    if !std.bytes.eq(data[0..4], b"qoif") { return .None }
+    if !std.bytes.eq(data[data.len() - 8..data.len()], b"\x00\x00\x00\x00\x00\x00\x00\x01") {
+        return .None
+    }
+    let w = (data[4].to_u64() << 24) | (data[5].to_u64() << 16) | (data[6].to_u64() << 8) | data[7].to_u64()
+    let h = (data[8].to_u64() << 24) | (data[9].to_u64() << 16) | (data[10].to_u64() << 8) | data[11].to_u64()
+    let ch = data[12]
+    let cs = data[13]
+    if w == 0 || h == 0 || (ch != 3 && ch != 4) || cs > 1 { return .None }
+    let total = w * h
+    let out: Vec<u8> = Vec.with_capacity_u8(total * 4)
+    let index: [u32; 64] = [0; 64]
+    let r: u8 = 0
+    let g: u8 = 0
+    let b: u8 = 0
+    let a: u8 = 255
+    let p: u64 = 14
+    let end = data.len() - 8
+    let at: u64 = 0
+    while at < total {
+        if p >= end { return .None }
+        let op = data[p]
+        p += 1
+        if op == 0xfe {
+            if end - p < 3 { return .None }
+            r = data[p]; g = data[p + 1]; b = data[p + 2]
+            p += 3
+        } else if op == 0xff {
+            if end - p < 4 { return .None }
+            r = data[p]; g = data[p + 1]; b = data[p + 2]; a = data[p + 3]
+            p += 4
+        } else if op < 64 {
+            let pk = index[op.to_u64()]
+            r = pk.to_u8()
+            g = (pk >> 8).to_u8()
+            b = (pk >> 16).to_u8()
+            a = (pk >> 24).to_u8()
+        } else if op < 128 {
+            r = r.wrapping_add((op >> 4) & 3).wrapping_sub(2)
+            g = g.wrapping_add((op >> 2) & 3).wrapping_sub(2)
+            b = b.wrapping_add(op & 3).wrapping_sub(2)
+        } else if op < 192 {
+            if p >= end { return .None }
+            let dg = (op & 63).wrapping_sub(32)
+            let b2 = data[p]
+            p += 1
+            r = r.wrapping_add(dg).wrapping_add(b2 >> 4).wrapping_sub(8)
+            g = g.wrapping_add(dg)
+            b = b.wrapping_add(dg).wrapping_add(b2 & 15).wrapping_sub(8)
+        } else {
+            let count = (op & 63).to_u64()
+            if count >= total - at { return .None }
+            let oa = if ch == 3 { 255u8 } else { a }
+            for _ in 0..count {
+                out.push_bytes([r, g, b, oa])
+            }
+            at += count
+        }
+        index[l6_hash(r, g, b, a)] = l6_pack(r, g, b, a)
+        let oa = if ch == 3 { 255u8 } else { a }
+        out.push_bytes([r, g, b, oa])
+        at += 1
+    }
+    if p != end { return .None }
+    .Some(out)
+}
+
+priv fn l6_check(w: u32, h: u32, ch: u8, cs: u8, chunks: [u8]) -> bool {
+    let file = qoi_file(w, h, ch, cs, chunks)
+    l6_matches_ref(file.view_of())
+}
+
+priv fn l6_matches_ref(bytes: [u8]) -> bool {
+    let caps = image.Caps.default()
+    let expected = l6_ref_decode(bytes)
+    let actual = qoi_result(bytes, caps)
+    match (expected, actual) {
+        (.Some(exp), .Ok(img)) => std.bytes.eq(img.pixels, exp),
+        (.None, .Err(.Malformed)) => true,
+        _ => false,
+    }
+}
+
+test "qoi fast encode matches reference across 8-pixel batch boundaries" {
+    let widths: [u32; 13] = [1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 65]
+    for i in 0..13u64 {
+        let w = widths[i]
+        let px_count = w.to_u64()
+        let pixels: Vec<u8> = Vec.with_capacity_u8(px_count * 4)
+        let rng: std.rand.Rng = std.rand.seeded(0x9e37_79b9_7f4a_7c15u64 ^ (px_count * 0x10001u64))
+        for k in 0..px_count {
+            let word: u64 = rng.next()
+            let mode = k % 7
+            if mode == 0 {
+                pixels.push_bytes([0u8, 0, 0, 255])
+            } else if mode == 1 {
+                pixels.push_bytes([1u8, 0, 255, 255])
+            } else if mode == 2 {
+                pixels.push_bytes([20u8, 22, 19, 255])
+            } else if mode == 3 {
+                pixels.push_bytes([20u8, 22, 19, 255])
+            } else {
+                pixels.push(word.to_u8())
+                pixels.push((word >> 8).to_u8())
+                pixels.push((word >> 16).to_u8())
+                pixels.push(if mode == 5 { (word >> 24).to_u8() } else { 255 })
+            }
+        }
+        let img = image.Image { w: w, h: 1, pixels: pixels.clone() }
+        let enc = image.qoi_encode(img)?
+        let ref_enc = l6_ref_encode(w, 1, pixels.view_of())
+        assert std.bytes.eq(enc, ref_enc)
+        let dec = image.decode(enc, image.Caps.default())?
+        assert std.bytes.eq(dec.pixels, pixels)
+    }
+    // 9x1 raster with no adjacent duplicates so pixels 1..8 stay on the 8-pixel SIMD batch
+    // path, colliding repeatedly in slot 53 (R = 0, 64) with two genuine INDEX hits (53 and 59).
+    let reds: [u8; 9] = [1, 0, 64, 0, 2, 0, 64, 2, 0]
+    let simd_px: Vec<u8> = Vec.with_capacity_u8(36)
+    for i in 0..9u64 {
+        simd_px.push_bytes([reds[i], 0, 0, 255])
+    }
+    let simd_enc = image.qoi_encode(image.Image { w: 9, h: 1, pixels: simd_px.clone() })?
+    let simd_ref = l6_ref_encode(9, 1, simd_px.view_of())
+    assert std.bytes.eq(simd_enc, simd_ref)
+    assert std.bytes.eq(image.decode(simd_enc.view_of(), image.Caps.default())?.pixels, simd_px)
+    let hit_53 = false
+    let hit_59 = false
+    let index_ops: u64 = 0
+    let p: u64 = 14
+    let end = simd_enc.len() - 8
+    while p < end {
+        let op = simd_enc[p]
+        if op == 0xfe { p += 4 }
+        else if op == 0xff { p += 5 }
+        else if op < 64 {
+            index_ops += 1
+            if op == 53 { hit_53 = true }
+            if op == 59 { hit_59 = true }
+            p += 1
+        } else if op < 128 { p += 1 }
+        else if op < 192 { p += 2 }
+        else { p += 1 }
+    }
+    assert index_ops == 2 && hit_53 && hit_59
+}
+
+test "qoi fast encode handles chunk-0 sizing and mid-stream reserve growth" {
+    // 4000-pixel opaque-black prefix (compresses to 65 bytes across chunk 0) followed by
+    // 54000 unique alternating-alpha pixels (5 bytes/px) so initial capacity stays below
+    // rem_worst0 (248384 < 270087) and chunk 1 enters the mid-stream reserve_u8 branch.
+    let prefix: u64 = 4000
+    let tail: u64 = 54000
+    let total = prefix + tail
+    let pixels: Vec<u8> = Vec.with_capacity_u8(total * 4)
+    for _ in 0..prefix {
+        pixels.push_bytes([0u8, 0, 0, 255])
+    }
+    for i in 0..tail {
+        pixels.push((i & 255).to_u8())
+        pixels.push(((i >> 8) & 255).to_u8())
+        pixels.push(((i >> 16) & 255).to_u8())
+        pixels.push(if (i & 1) == 0 { 1u8 } else { 2u8 })
+    }
+    let img = image.Image { w: total.to_u32(), h: 1, pixels: pixels.clone() }
+    let enc = image.qoi_encode(img)?
+    assert enc.len() == 22 + 65 + tail * 5
+    assert total * 4 + 16384 < enc.len()
+    let ref_enc = l6_ref_encode(total.to_u32(), 1, pixels.view_of())
+    assert std.bytes.eq(enc, ref_enc)
+    let dec = image.decode(enc, image.Caps.default())?
+    assert std.bytes.eq(dec.pixels, pixels)
+    // Also test expanding chunk 0 directly (> 65536 bytes).
+    let exp_px: u64 = 20000
+    let exp_pixels = pixels.view_of()[prefix * 4..(prefix + exp_px) * 4]
+    let exp_vec: Vec<u8> = Vec.with_capacity_u8(exp_px * 4)
+    exp_vec.push_bytes(exp_pixels)
+    let exp_img = image.Image { w: exp_px.to_u32(), h: 1, pixels: exp_vec.clone() }
+    let exp_enc = image.qoi_encode(exp_img)?
+    assert std.bytes.eq(exp_enc, l6_ref_encode(exp_px.to_u32(), 1, exp_pixels))
+    assert std.bytes.eq(image.decode(exp_enc, image.Caps.default())?.pixels, exp_vec)
+}
+
+test "qoi fast encode and decode preserve runs across boundaries and buffer cap" {
+    let lens: [u64; 14] = [1, 2, 7, 8, 9, 15, 16, 17, 61, 62, 63, 64, 124, 3205]
+    for i in 0..14u64 {
+        let n = lens[i]
+        let pixels: Vec<u8> = Vec.with_capacity_u8(n * 4)
+        for _ in 0..n {
+            pixels.push_bytes([0u8, 0, 0, 255])
+        }
+        let img = image.Image { w: n.to_u32(), h: 1, pixels: pixels.clone() }
+        let enc = image.qoi_encode(img)?
+        assert std.bytes.eq(enc, l6_ref_encode(n.to_u32(), 1, pixels.view_of()))
+        assert std.bytes.eq(image.decode(enc, image.Caps.default())?.pixels, pixels)
+    }
+    // Single run longer than 62 * 16376 = 1,015,312 pixels to hit qoi_emit_run max_bytes cap.
+    let w: u32 = 1020
+    let h: u32 = 1000
+    let total = w.to_u64() * h.to_u64()
+    let big: Vec<u8> = Vec.filled(total * 4, 0xaa)
+    let big_img = image.Image { w: w, h: h, pixels: big }
+    let big_enc = image.qoi_encode(big_img)?
+    // 1 RGB/RGBA chunk (5 bytes) + ceil(1019999 / 62) = 16452 run bytes + 22 framing bytes.
+    assert big_enc.len() == 22 + 5 + 16452
+    let big_dec = image.decode(big_enc, image.Caps.default())?
+    assert big_dec.pixels.len() == total * 4
+    assert big_dec.pixels[0] == 0xaa && big_dec.pixels[total * 4 - 1] == 0xaa
+    assert big_dec.pixels[(1015312u64) * 4] == 0xaa
+}
+
+test "qoi lazy sync handles short forward, long early-exit, and non-exhausting reverse" {
+    // 1. Short forward sync (<= 384) inside RGB_PURE with tail lengths 0..7.
+    for tail in 0..8u64 {
+        let count = 300 + tail
+        let chunks: Vec<u8> = Vec.with_capacity_u8(count * 4 + 64)
+        for i in 0..count {
+            chunks.push_bytes([0xfeu8, (i * 17).to_u8(), (i * 31).to_u8(), (i * 47).to_u8()])
+        }
+        // Probe all 64 slots via INDEX after the lazy run.
+        for s in 0..64u8 {
+            chunks.push(s)
+        }
+        let file = qoi_file((count + 64).to_u32(), 1, 4, 0, chunks.view_of())
+        assert l6_matches_ref(file.view_of())
+    }
+    // 2. Long reverse sync (> 384) with seen == ~0 early exit.
+    let long_chunks: Vec<u8> = Vec.with_capacity_u8(2000 * 4 + 64)
+    for i in 0..2000u64 {
+        long_chunks.push_bytes([0xfeu8, (i * 3).to_u8(), (i * 5 + 1).to_u8(), (i * 11 + 2).to_u8()])
+    }
+    for s in 0..64u8 {
+        long_chunks.push(s)
+    }
+    assert l6_check(2064, 1, 4, 0, long_chunks.view_of())
+    // 3. Long reverse sync (> 384) where only slot 53 is written after syncing slot 9.
+    //    Syncing via INDEX 53 keeps slot 9 strictly before `synced` (never echoed into the
+    //    dirty span), proving reverse sync preserves unseen older slots and keeps slot 7 zero.
+    let sparse: Vec<u8> = Vec.with_capacity_u8(4096)
+    let slot9 = l6_hash(10, 20, 30, 255).to_u8()
+    sparse.push_bytes([0xfeu8, 10, 20, 30])
+    sparse.push_bytes([0xfeu8, 64, 0, 0])
+    sparse.push(53)
+    // 500 RGB chunks toggling between two pixels in slot 53: (64,0,0,255) and (128,0,0,255).
+    for i in 0..500u64 {
+        let r: u8 = if (i & 1) == 0 { 64 } else { 128 }
+        sparse.push_bytes([0xfeu8, r, 0, 0])
+    }
+    sparse.push(slot9)
+    sparse.push(53)
+    sparse.push(7)
+    let sparse_file = qoi_file(506, 1, 4, 0, sparse.view_of())
+    assert image.qoi_sample_mode(sparse_file.view_of(), 14, sparse_file.len() - 8, false, 0) == image.QOI_MODE_RGB_PURE
+    assert l6_matches_ref(sparse_file.view_of())
+    let sparse_dec = image.decode(sparse_file.view_of(), image.Caps.default())?
+    assert std.bytes.eq(sparse_dec.pixels.view_of()[503 * 4..504 * 4], [10u8, 20, 30, 255])
+    assert std.bytes.eq(sparse_dec.pixels.view_of()[504 * 4..505 * 4], [128u8, 0, 0, 255])
+    assert std.bytes.eq(sparse_dec.pixels.view_of()[505 * 4..506 * 4], [0u8, 0, 0, 0])
+}
+
+test "qoi three-channel non-opaque rgba and uninitialized index stay bit-exact" {
+    // 1. 3-ch RGB_PURE with opaque 0xff (stays lazy) and non-opaque 0xff (switches to eager_only).
+    let c1: Vec<u8> = Vec.with_capacity_u8(4096)
+    for i in 0..300u64 {
+        c1.push_bytes([0xfeu8, (i * 19 + 5).to_u8(), (i * 7 + 11).to_u8(), (i * 23 + 3).to_u8()])
+    }
+    c1.push_bytes([0xffu8, 40, 50, 60, 255])
+    c1.push(l6_hash(40, 50, 60, 255).to_u8())
+    c1.push_bytes([0xffu8, 40, 50, 60, 128])
+    c1.push(l6_hash(40, 50, 60, 128).to_u8())
+    c1.push(l6_hash(40, 50, 60, 255).to_u8())
+    // Follow with DIFF/LUMA (must keep internal alpha 128/255 while outputting 255).
+    c1.push(0x40 | (3 << 4) | (2 << 2) | 1)
+    c1.push_bytes([0x80 | 35, (10 << 4) | 6])
+    c1.push(l6_hash(40, 50, 60, 128).to_u8())
+    assert l6_check(308, 1, 3, 0, c1.view_of())
+    assert l6_check(308, 1, 3, 1, c1.view_of())
+
+    // 2. 3-ch LUMA_SPEC hitting uninitialized INDEX 5 at at == 0 and overwriting slot 0.
+    let c2: Vec<u8> = Vec.with_capacity_u8(4096)
+    c2.push(5)
+    for _ in 0..400u64 {
+        c2.push_bytes([0x80 | 33, (8 << 4) | 8])
+    }
+    c2.push(0)
+    c2.push(5)
+    assert l6_check(403, 1, 3, 0, c2.view_of())
+
+    // 3. 3-ch LUMA_SPEC writing slot 0, then reading uninitialized INDEX 40 (must clobber slot 0
+    //    with (0,0,0,0) and switch to eager_only so subsequent INDEX 0 yields (0,0,0,255)).
+    let c3: Vec<u8> = Vec.with_capacity_u8(4096)
+    for _ in 0..100u64 {
+        c3.push_bytes([0x80 | 32, (8 << 4) | 8])
+    }
+    c3.push_bytes([0xfeu8, 11, 22, 33])
+    // Alternate opposite LUMA steps so only slots 43 and 54 are touched; slot 40 stays zero.
+    for i in 0..300u64 {
+        if (i & 1) == 0 {
+            c3.push_bytes([0x80 | 33, (9 << 4) | 7])
+        } else {
+            c3.push_bytes([0x80 | 31, (7 << 4) | 9])
+        }
+    }
+    // (2*3 + 1*5 + 0*7 + 255*11) = 2816 = 44 * 64 -> slot 0.
+    c3.push_bytes([0xfeu8, 2, 1, 0])
+    c3.push(40)
+    c3.push(0)
+    // Keep >= 256 trailing pixels so INDEX 40 exits the SIMD loop and triggers eager_only resampling.
+    for _ in 0..260u64 {
+        c3.push_bytes([0x80 | 32, (8 << 4) | 8])
+    }
+    let c3_file = qoi_file(664, 1, 3, 0, c3.view_of())
+    assert image.qoi_sample_mode(c3_file.view_of(), 14, c3_file.len() - 8, false, 0xff00_0000) == image.QOI_MODE_LUMA_SPEC
+    assert l6_matches_ref(c3_file.view_of())
+    let c3_dec = image.decode(c3_file.view_of(), image.Caps.default())?
+    assert std.bytes.eq(c3_dec.pixels.view_of()[401 * 4..402 * 4], [2u8, 1, 0, 255])
+    assert std.bytes.eq(c3_dec.pixels.view_of()[402 * 4..403 * 4], [0u8, 0, 0, 255])
+    assert std.bytes.eq(c3_dec.pixels.view_of()[403 * 4..404 * 4], [0u8, 0, 0, 255])
+
+    // 4. 3-ch initial RUN at at == 0 must still record (0,0,0,255) in slot 53.
+    let c4: [u8; 7] = [0xc9, 0xfe, 1, 2, 3, 53, 0xc0]
+    assert l6_check(13, 1, 3, 0, c4)
+    assert l6_check(13, 1, 4, 0, c4)
+}
+
+test "qoi decodes transitions across all six kernels and block boundaries" {
+    let chunks: Vec<u8> = Vec.with_capacity_u8(512 * 1024)
+    let count: u64 = 0
+    // Block 1 (16384 px): RGB_PURE with a RUN and INDEX inside.
+    for i in 0..16380u64 {
+        chunks.push_bytes([0xfeu8, (i * 13).to_u8(), (i * 29).to_u8(), (i * 43).to_u8()])
+    }
+    chunks.push(0xc1)
+    chunks.push(12)
+    chunks.push(34)
+    count += 16384
+    // Block 2 (16384 px): RGBA_PURE with embedded LUMA and INDEX.
+    let p_rgba_pure = 14 + chunks.len()
+    for i in 0..16382u64 {
+        chunks.push_bytes([0xffu8, (i * 17).to_u8(), (i * 31).to_u8(), (i * 7).to_u8(), (i * 5 + 1).to_u8()])
+    }
+    chunks.push_bytes([0x80 | 32, (8 << 4) | 8])
+    chunks.push(55)
+    count += 16384
+    // Block 3 (16384 px): RGB_SPEC ending on opaque 0xff so Block 4 samples LUMA_SPEC directly.
+    let p_rgb_spec = 14 + chunks.len()
+    for i in 0..16383u64 {
+        let m = i % 5
+        if m < 3 {
+            chunks.push_bytes([0xfeu8, (i * 11).to_u8(), (i * 23).to_u8(), (i * 37).to_u8()])
+        } else if m == 3 {
+            chunks.push_bytes([0x80 | 40, (12 << 4) | 4])
+        } else {
+            chunks.push(0x40 | (3 << 4) | (1 << 2) | 2)
+        }
+    }
+    chunks.push_bytes([0xffu8, 100, 110, 120, 255])
+    count += 16384
+    // Block 4 (1001 px): LUMA_SPEC (opaque) dropping alpha mid-block via 0xff to exit early at 50153.
+    let p_luma_spec = 14 + chunks.len()
+    for i in 0..1000u64 {
+        chunks.push_bytes([0x80 | ((30 + (i % 10)).to_u8()), (((6 + (i % 5)) << 4) | (7 + (i % 4))).to_u8()])
+    }
+    chunks.push_bytes([0xffu8, 100, 110, 120, 127])
+    count += 1001
+    // Block 5 (16384 px, 50153..66537): MIXED (alternating LUMA + RGBA + DIFF, plus INDEX and RUN).
+    let p_mixed = 14 + chunks.len()
+    for i in 0..16379u64 {
+        let m = i % 3
+        if m == 0 {
+            chunks.push_bytes([0x80 | 31, (7 << 4) | 9])
+        } else if m == 1 {
+            chunks.push_bytes([0xffu8, (i * 7).to_u8(), (i * 13).to_u8(), (i * 19).to_u8(), (i * 23).to_u8()])
+        } else {
+            chunks.push(0x40 | (1 << 4) | (3 << 2) | 0)
+        }
+    }
+    chunks.push(0)
+    chunks.push(0xc3)
+    count += 16384
+    // Block 6 (66537..82972): DELTA with runs 1, 7, 8, 9, 15, 62, INDEX, a 62-px run crossing
+    // 5 * 16384 (81920), and a 62-px run crossing the block limit (66537 + 16384 = 82921).
+    let p_delta = 14 + chunks.len()
+    chunks.push(0xc0)
+    chunks.push(0xc6)
+    chunks.push(0xc7)
+    chunks.push(0xc8)
+    chunks.push(0xce)
+    chunks.push(0xfd)
+    chunks.push(1)
+    chunks.push(2)
+    chunks.push(3)
+    count += 1 + 7 + 8 + 9 + 15 + 62 + 3
+    for _ in 0..15268u64 {
+        chunks.push(0x40 | (2 << 4) | (2 << 2) | 3)
+    }
+    chunks.push(0xfd)
+    count += 15268 + 62
+    for _ in 0..938u64 {
+        chunks.push(0x40 | (2 << 4) | (2 << 2) | 3)
+    }
+    chunks.push(0xfd)
+    count += 938 + 62
+    // Tail (< 256 px) ending on an exact 62-px run.
+    for _ in 0..10u64 {
+        chunks.push(0x40 | (2 << 4) | (2 << 2) | 3)
+    }
+    chunks.push(0xfd)
+    count += 72
+    let file = qoi_file(count.to_u32(), 1, 4, 0, chunks.view_of())
+    let chunks_end = file.len() - 8
+    assert image.qoi_sample_mode(file.view_of(), 14, chunks_end, false, 0) == image.QOI_MODE_RGB_PURE
+    assert image.qoi_sample_mode(file.view_of(), p_rgba_pure, chunks_end, false, 0) == image.QOI_MODE_RGBA_PURE
+    assert image.qoi_sample_mode(file.view_of(), p_rgb_spec, chunks_end, false, 0) == image.QOI_MODE_RGB_SPEC
+    assert image.qoi_sample_mode(file.view_of(), p_luma_spec, chunks_end, false, 0) == image.QOI_MODE_LUMA_SPEC
+    assert image.qoi_sample_mode(file.view_of(), p_mixed, chunks_end, false, 0) == image.QOI_MODE_MIXED
+    assert image.qoi_sample_mode(file.view_of(), p_delta, chunks_end, false, 0) == image.QOI_MODE_DELTA
+    assert l6_matches_ref(file.view_of())
+}
+
+test "qoi hash collisions and malformed truncations inside every kernel" {
+    // Colliding pixels in slot 53.
+    let col_px: [u8; 24] = [
+        0, 0, 0, 255,
+        64, 0, 0, 255,
+        128, 0, 0, 255,
+        0, 64, 0, 255,
+        0, 0, 64, 255,
+        0, 0, 0, 191,
+    ]
+    let col_vec: Vec<u8> = Vec.with_capacity_u8(24)
+    col_vec.push_bytes(col_px)
+    let col_img = image.Image { w: 6, h: 1, pixels: col_vec.clone() }
+    let col_enc = image.qoi_encode(col_img)?
+    assert std.bytes.eq(col_enc, l6_ref_encode(6, 1, col_px))
+    assert std.bytes.eq(image.decode(col_enc, image.Caps.default())?.pixels, col_vec)
+
+    // Near-EOF truncated multi-byte opcodes and run overflows inside LUMA_SPEC / RGB_PURE / RGB_SPEC / RGBA_PURE / MIXED.
+    let luma_trunc: Vec<u8> = Vec.with_capacity_u8(2048)
+    for _ in 0..400u64 { luma_trunc.push_bytes([0x80 | 32, (8 << 4) | 8]) }
+    luma_trunc.push(0x80 | 32)
+    assert l6_check(401, 1, 3, 0, luma_trunc.view_of())
+    assert l6_check(401, 1, 4, 0, luma_trunc.view_of())
+
+    let luma_over: Vec<u8> = Vec.with_capacity_u8(2048)
+    for _ in 0..400u64 { luma_over.push_bytes([0x80 | 32, (8 << 4) | 8]) }
+    luma_over.push(0xc1)
+    assert l6_check(401, 1, 3, 0, luma_over.view_of())
+
+    let rgb_trunc: Vec<u8> = Vec.with_capacity_u8(2048)
+    for i in 0..400u64 { rgb_trunc.push_bytes([0xfeu8, i.to_u8(), 2, 3]) }
+    rgb_trunc.push_bytes([0xfeu8, 1, 2])
+    assert l6_check(401, 1, 3, 0, rgb_trunc.view_of())
+
+    let rgb_spec_trunc: Vec<u8> = Vec.with_capacity_u8(1024)
+    for i in 0..100u64 {
+        rgb_spec_trunc.push_bytes([0xfeu8, i.to_u8(), 1, 2])
+        rgb_spec_trunc.push_bytes([0xfeu8, (i + 1).to_u8(), 3, 4])
+        rgb_spec_trunc.push(0x40 | (3 << 4) | (2 << 2) | 1)
+    }
+    rgb_spec_trunc.push_bytes([0xfeu8, 1, 2])
+    for ch in [3u8, 4u8] {
+        let bad_file = qoi_file(301, 1, ch, 0, rgb_spec_trunc.view_of())
+        let force_alpha: u32 = if ch == 3 { 0xff00_0000 } else { 0 }
+        assert image.qoi_sample_mode(bad_file.view_of(), 14, bad_file.len() - 8, false, force_alpha) == image.QOI_MODE_RGB_SPEC
+        assert l6_matches_ref(bad_file.view_of())
+        assert qoi_result(bad_file.view_of(), image.Caps.default()) is .Err(.Malformed)
+    }
+
+    let rgba_trunc: Vec<u8> = Vec.with_capacity_u8(4096)
+    for i in 0..400u64 { rgba_trunc.push_bytes([0xffu8, i.to_u8(), 2, 3, 4]) }
+    rgba_trunc.push_bytes([0xffu8, 1, 2, 3])
+    assert l6_check(401, 1, 4, 0, rgba_trunc.view_of())
+
+    let mixed_over: Vec<u8> = Vec.with_capacity_u8(4096)
+    for i in 0..200u64 {
+        mixed_over.push_bytes([0x80 | 32, (8 << 4) | 8])
+        mixed_over.push_bytes([0xffu8, i.to_u8(), 10, 20, 30])
+    }
+    mixed_over.push(0xc1)
+    assert l6_check(401, 1, 4, 0, mixed_over.view_of())
+
+    let delta_over: Vec<u8> = Vec.with_capacity_u8(1024)
+    for _ in 0..400u64 { delta_over.push(0) }
+    delta_over.push(0xc1)
+    assert l6_check(401, 1, 4, 0, delta_over.view_of())
+}

@@ -1,0 +1,102 @@
+namespace image.tests
+
+/// An 11-pixel row is one 8-pixel vector block plus a 3-pixel scalar tail.
+priv fn diff_frame(w: u32, h: u32, seed: u32) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            pixels.push(((x * 37 + y * 11 + seed) & 255).to_u8())
+            pixels.push(((x * 5 + y * 71 + seed * 3) & 255).to_u8())
+            pixels.push(((x * y + seed * 7) & 255).to_u8())
+            pixels.push(((200 + x + y) & 255).to_u8())
+        }
+    }
+    image.Image { w, h, pixels }
+}
+
+priv fn bump(mut frame: image.Image, x: u32, y: u32, channel: u64, by: u8) {
+    let at = (y.to_u64() * frame.w.to_u64() + x.to_u64()) * 4 + channel
+    frame.pixels[at] = if frame.pixels[at] >= by { frame.pixels[at] - by } else { frame.pixels[at] + by }
+}
+
+test "identical frames diff as all exact" {
+    let a = diff_frame(11, 5, 3)
+    let r = image.diff(a, a, image.DiffOptions.exact())?
+    assert r.total_pixels() == 55
+    assert r.exact == 55
+    assert r.within_tolerance == 0 && r.mismatched == 0
+    assert r.histogram[0] == 55
+    assert r.max_delta == 0
+    assert r.dirty == .None
+    assert r.passed()
+}
+
+test "DiffOptions.within builds the requested channel tolerance" {
+    assert image.DiffOptions.within(0) == image.DiffOptions.exact()
+    assert image.DiffOptions.within(1).tolerance == 1
+    assert image.DiffOptions.within(20) == image.DiffOptions { tolerance: 20 }
+    assert image.DiffOptions.within(255).tolerance == 255
+}
+
+test "a one LSB drift passes tolerance 1 but not exact" {
+    let a = diff_frame(11, 4, 9)
+    let b = a.clone()
+    bump(mut b, 2, 1, 0, 1)
+    bump(mut b, 9, 3, 3, 1)
+    let tol = image.diff(a, b, image.DiffOptions.within(1))?
+    assert tol.passed()
+    assert tol.within_tolerance == 2 && tol.exact == 42
+    assert tol.histogram[1] == 2
+    assert tol.dirty == .None
+    let exact = image.diff(a, b, image.DiffOptions.exact())?
+    assert !exact.passed()
+    assert exact.mismatched == 2
+    assert exact.dirty == .Some(image.Rect { x: 2, y: 1, w: 8, h: 3 })
+}
+
+test "mismatches in the vector body and scalar tail share one dirty box" {
+    let a = diff_frame(11, 6, 1)
+    let b = a.clone()
+    bump(mut b, 3, 2, 1, 40)
+    bump(mut b, 10, 4, 2, 7)
+    bump(mut b, 5, 5, 0, 1)
+    let r = image.diff(a, b, image.DiffOptions.within(1))?
+    assert r.mismatched == 2
+    assert r.within_tolerance == 1
+    assert r.exact == 63
+    assert r.max_delta == 40
+    assert r.histogram[40] == 1 && r.histogram[7] == 1 && r.histogram[1] == 1
+    assert r.dirty == .Some(image.Rect { x: 3, y: 2, w: 8, h: 3 })
+}
+
+test "the SIMD diff agrees with a per-pixel scalar reference" {
+    let a = diff_frame(37, 9, 5)
+    let b = diff_frame(37, 9, 6)
+    let r = image.diff(a, b, image.DiffOptions { tolerance: 20 })?
+    let hist: [u64; 256] = [0; 256]
+    let mismatched: u64 = 0
+    let top: u8 = 0
+    for p in 0..(37u64 * 9) {
+        let d: u8 = 0
+        for c in 0..4u64 {
+            let x = a.pixels[p * 4 + c]
+            let y = b.pixels[p * 4 + c]
+            let e = if x > y { x - y } else { y - x }
+            if e > d { d = e }
+        }
+        hist[d.to_u64()] = hist[d.to_u64()] + 1
+        if d > 20 { mismatched += 1 }
+        if d > top { top = d }
+    }
+    assert r.mismatched == mismatched
+    assert r.max_delta == top
+    for d in 0..256u64 { assert r.histogram[d] == hist[d] }
+    assert r.exact + r.within_tolerance + r.mismatched == r.total_pixels()
+}
+
+test "diff rejects frames of different sizes and malformed buffers" {
+    let a = diff_frame(4, 4, 0)
+    assert (try image.diff(a, diff_frame(4, 5, 0), image.DiffOptions.exact())) is .Err(.Unsupported)
+    let short = image.Image { w: 4, h: 4, pixels: [0, 0, 0, 0] }
+    assert (try image.diff(a, short, image.DiffOptions.exact())) is .Err(.Malformed)
+}

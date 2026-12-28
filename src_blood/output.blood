@@ -1,0 +1,249 @@
+namespace syntheraqr
+
+pub fn encode_output(img: image.Image, fmt: OutFormat, qr: view QrMatrix, opts: view RenderOptions) -> Vec<u8> fails { image.Error, BadInput } {
+    match fmt {
+        .Svg => {
+            let s = to_svg(qr, opts)?
+            return std.bytes.of_str(s)
+        },
+        .Png => image.png_encode(img)?,
+        .Jpg => {
+            let flat = flatten_alpha_white(img)
+            let rgb = rgba_to_rgb(flat)
+            image.jpeg_encode(rgb, 92u32)?
+        },
+        .Webp => image.webp_encode(img)?,
+    }
+}
+
+fn flatten_alpha_white(img: image.Image) -> image.Image {
+    let out: Vec<u8> = Vec.filled<u8>(img.pixels.len(), 255u8)
+    loop (i: u64 = 0u64) {
+        if i + 4u64 > img.pixels.len() { break }
+        let a: u32 = img.pixels[i + 3u64].to_u32()
+        let r: u32 = img.pixels[i].to_u32()
+        let g: u32 = img.pixels[i + 1u64].to_u32()
+        let b: u32 = img.pixels[i + 2u64].to_u32()
+        let p: [u8] = out.items.slice_mut(i, i + 4u64)
+        if a == 255u32 {
+            p[0] = r.to_u8(); p[1] = g.to_u8(); p[2] = b.to_u8(); p[3] = 255u8
+        } else if a == 0u32 {
+            p[0] = 255u8; p[1] = 255u8; p[2] = 255u8; p[3] = 255u8
+        } else {
+            p[0] = (((r * a) + (255u32 * (255u32 - a))) / 255u32).to_u8()
+            p[1] = (((g * a) + (255u32 * (255u32 - a))) / 255u32).to_u8()
+            p[2] = (((b * a) + (255u32 * (255u32 - a))) / 255u32).to_u8()
+            p[3] = 255u8
+        }
+        continue(i + 4u64)
+    }
+    image.Image { w: img.w, h: img.h, pixels: out }
+}
+
+fn rgba_to_rgb(move img: image.Image) -> image.Image {
+    img
+}
+
+pub fn to_svg(qr: view QrMatrix, opts: view RenderOptions) -> str fails { BadInput } {
+    let count: u32 = qr.size
+    let size: u32 = opts.size
+    let pair = layout(size, opts.margin, count)?
+    let dot_size: u32 = pair.0
+    let offset: u32 = pair.1
+    let fg = hex6(opts.fg)
+
+    let s: str = ""
+    s.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    push_u32(mut s, size)
+    s.push("\" height=\"")
+    push_u32(mut s, size)
+    s.push("\" viewBox=\"0 0 ")
+    push_u32(mut s, size)
+    s.push(" ")
+    push_u32(mut s, size)
+    s.push("\">\n")
+
+    match opts.bg {
+        .Some(c) => {
+            s.push("<rect width=\"100%\" height=\"100%\" fill=\"")
+            s.push(hex6(c))
+            s.push("\"/>\n")
+        },
+        .None => {},
+    }
+
+    let fill: str = match opts.fg2 {
+        .Some(f2) => {
+            let fg2 = hex6(f2)
+            s.push("<defs><linearGradient id=\"g\" gradientUnits=\"userSpaceOnUse\" x1=\"")
+            push_u32(mut s, offset)
+            s.push("\" y1=\"")
+            push_u32(mut s, offset)
+            s.push("\" x2=\"")
+            let x2: u32 = if size > offset { size - offset } else { 0u32 }
+            push_u32(mut s, x2)
+            s.push("\" y2=\"")
+            push_u32(mut s, x2)
+            s.push("\">")
+            s.push("<stop offset=\"0%\" stop-color=\"")
+            s.push(fg)
+            s.push("\"/><stop offset=\"100%\" stop-color=\"")
+            s.push(fg2)
+            s.push("\"/></linearGradient></defs>\n")
+            "url(#g)".clone()
+        },
+        .None => fg.clone(),
+    }
+
+    loop (j: u32 = 0u32) {
+        if j >= count { break }
+        loop (i: u32 = 0u32) {
+            if i >= count { break }
+            match module_shape(qr, i, j, opts.style) {
+                .Some(shape) => {
+                    let x: f64 = offset.to_f64() + i.to_f64() * dot_size.to_f64()
+                    let y: f64 = offset.to_f64() + j.to_f64() * dot_size.to_f64()
+                    shape_svg(mut s, shape, x, y, dot_size.to_f64(), fill)
+                },
+                .None => {},
+            }
+            continue(i + 1u32)
+        }
+        continue(j + 1u32)
+    }
+
+    s.push("</svg>\n")
+    s
+}
+
+fn hex6(c: [u8; 3]) -> str {
+    let s: str = "#"
+    push_hex2(mut s, c[0])
+    push_hex2(mut s, c[1])
+    push_hex2(mut s, c[2])
+    s
+}
+
+fn push_hex2(mut s: str, v: u8) {
+    let hi: u8 = v / 16u8
+    let lo: u8 = v % 16u8
+    s.push(hex_char(hi))
+    s.push(hex_char(lo))
+}
+
+fn hex_char(v: u8) -> str {
+    match v {
+        0u8 => "0", 1u8 => "1", 2u8 => "2", 3u8 => "3", 4u8 => "4", 5u8 => "5", 6u8 => "6", 7u8 => "7",
+        8u8 => "8", 9u8 => "9", 10u8 => "a", 11u8 => "b", 12u8 => "c", 13u8 => "d", 14u8 => "e", _ => "f",
+    }
+}
+
+fn push_u32(mut s: str, v: u32) {
+    std.text.push_u64(mut s, v.to_u64())
+}
+
+fn push_f2(mut s: str, v: f64) {
+    // format with 2 decimals, enough for SVG coords
+    let neg: bool = v < 0.0
+    let x: f64 = if neg { 0.0 - v } else { v }
+    let whole: i64 = x.to_i64()
+    let frac: i64 = ((x - whole.to_f64()) * 100.0 + 0.5).to_i64()
+    let frac2: i64 = if frac >= 100 { 99i64 } else { frac }
+    if neg { s.push("-") }
+    std.text.push_i64(mut s, whole)
+    s.push(".")
+    if frac2 < 10 { s.push("0") }
+    std.text.push_i64(mut s, frac2)
+}
+
+fn shape_svg(mut s: str, shape: Shape, x: f64, y: f64, size: f64, fill: str) {
+    let cx: f64 = x + size / 2.0
+    let cy: f64 = y + size / 2.0
+    let r: f64 = size / 2.0
+    match shape {
+        .Square => {
+            s.push("<rect x=\""); push_f2(mut s, x)
+            s.push("\" y=\""); push_f2(mut s, y)
+            s.push("\" width=\""); push_f2(mut s, size)
+            s.push("\" height=\""); push_f2(mut s, size)
+            s.push("\" fill=\""); s.push(fill); s.push("\"/>\n")
+        },
+        .Circle => {
+            s.push("<circle cx=\""); push_f2(mut s, cx)
+            s.push("\" cy=\""); push_f2(mut s, cy)
+            s.push("\" r=\""); push_f2(mut s, r)
+            s.push("\" fill=\""); s.push(fill); s.push("\"/>\n")
+        },
+        .Pill { dir } => {
+            s.push("<path d=\"")
+            if (dir & 1u8) != 0u8 {
+                // left
+                s.push("M"); push_f2(mut s, cx); s.push(" "); push_f2(mut s, cy)
+                s.push(" A"); push_f2(mut s, r); s.push(" "); push_f2(mut s, r); s.push(" 0 0 1 ")
+                push_f2(mut s, cx); s.push(" "); push_f2(mut s, cy)
+                s.push(" L"); push_f2(mut s, x); s.push(" "); push_f2(mut s, y + size)
+                s.push(" L"); push_f2(mut s, x); s.push(" "); push_f2(mut s, y); s.push(" Z")
+            } else if (dir & 2u8) != 0u8 {
+                // right
+                s.push("M"); push_f2(mut s, cx); s.push(" "); push_f2(mut s, cy)
+                s.push(" A"); push_f2(mut s, r); s.push(" "); push_f2(mut s, r); s.push(" 0 0 0 ")
+                push_f2(mut s, cx); s.push(" "); push_f2(mut s, cy)
+                s.push(" L"); push_f2(mut s, x + size); s.push(" "); push_f2(mut s, y + size)
+                s.push(" L"); push_f2(mut s, x + size); s.push(" "); push_f2(mut s, y); s.push(" Z")
+            } else if (dir & 4u8) != 0u8 {
+                // up
+                s.push("M"); push_f2(mut s, x + size); s.push(" "); push_f2(mut s, cy)
+                s.push(" A"); push_f2(mut s, r); s.push(" "); push_f2(mut s, r); s.push(" 0 0 0 ")
+                push_f2(mut s, x); s.push(" "); push_f2(mut s, cy)
+                s.push(" L"); push_f2(mut s, x); s.push(" "); push_f2(mut s, y + size)
+                s.push(" L"); push_f2(mut s, x + size); s.push(" "); push_f2(mut s, y + size); s.push(" Z")
+            } else {
+                // down
+                s.push("M"); push_f2(mut s, x); s.push(" "); push_f2(mut s, cy)
+                s.push(" A"); push_f2(mut s, r); s.push(" "); push_f2(mut s, r); s.push(" 0 0 1 ")
+                push_f2(mut s, x + size); s.push(" "); push_f2(mut s, cy)
+                s.push(" L"); push_f2(mut s, x + size); s.push(" "); push_f2(mut s, y)
+                s.push(" L"); push_f2(mut s, x); s.push(" "); push_f2(mut s, y); s.push(" Z")
+            }
+            s.push("\" fill=\""); s.push(fill); s.push("\"/>\n")
+        },
+        .Corner { cut } => {
+            s.push("<path d=\"")
+            match cut {
+                0u8 => {
+                    s.push("M"); push_f2(mut s, cx); s.push(" "); push_f2(mut s, y)
+                    s.push(" A"); push_f2(mut s, r); s.push(" "); push_f2(mut s, r); s.push(" 0 0 1 ")
+                    push_f2(mut s, x + size); s.push(" "); push_f2(mut s, cy)
+                    s.push(" L"); push_f2(mut s, x + size); s.push(" "); push_f2(mut s, y + size)
+                    s.push(" L"); push_f2(mut s, x); s.push(" "); push_f2(mut s, y + size)
+                    s.push(" L"); push_f2(mut s, x); s.push(" "); push_f2(mut s, y); s.push(" Z")
+                },
+                1u8 => {
+                    s.push("M"); push_f2(mut s, x + size); s.push(" "); push_f2(mut s, cy)
+                    s.push(" A"); push_f2(mut s, r); s.push(" "); push_f2(mut s, r); s.push(" 0 0 1 ")
+                    push_f2(mut s, cx); s.push(" "); push_f2(mut s, y + size)
+                    s.push(" L"); push_f2(mut s, x); s.push(" "); push_f2(mut s, y + size)
+                    s.push(" L"); push_f2(mut s, x); s.push(" "); push_f2(mut s, y)
+                    s.push(" L"); push_f2(mut s, x + size); s.push(" "); push_f2(mut s, y); s.push(" Z")
+                },
+                2u8 => {
+                    s.push("M"); push_f2(mut s, cx); s.push(" "); push_f2(mut s, y + size)
+                    s.push(" A"); push_f2(mut s, r); s.push(" "); push_f2(mut s, r); s.push(" 0 0 1 ")
+                    push_f2(mut s, x); s.push(" "); push_f2(mut s, cy)
+                    s.push(" L"); push_f2(mut s, x); s.push(" "); push_f2(mut s, y)
+                    s.push(" L"); push_f2(mut s, x + size); s.push(" "); push_f2(mut s, y)
+                    s.push(" L"); push_f2(mut s, x + size); s.push(" "); push_f2(mut s, y + size); s.push(" Z")
+                },
+                _ => {
+                    s.push("M"); push_f2(mut s, x); s.push(" "); push_f2(mut s, cy)
+                    s.push(" A"); push_f2(mut s, r); s.push(" "); push_f2(mut s, r); s.push(" 0 0 1 ")
+                    push_f2(mut s, cx); s.push(" "); push_f2(mut s, y)
+                    s.push(" L"); push_f2(mut s, x + size); s.push(" "); push_f2(mut s, y)
+                    s.push(" L"); push_f2(mut s, x + size); s.push(" "); push_f2(mut s, y + size)
+                    s.push(" L"); push_f2(mut s, x); s.push(" "); push_f2(mut s, y + size); s.push(" Z")
+                },
+            }
+            s.push("\" fill=\""); s.push(fill); s.push("\"/>\n")
+        },
+    }
+}

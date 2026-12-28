@@ -1,0 +1,1003 @@
+namespace image.jpeg.tests
+
+test "l2b idct8_slice_top matches idct8_slice across k_after 2..10" {
+    let quant: [i32; 64] = [0; 64]
+    for i in 0..64u64 {
+        quant[i] = ((i * 7 + 3) % 29 + 1).to_i32()
+    }
+    let coeffs: [i16; 256] = [0; 256]
+    let out_top = [0u8; 64]
+    let out_ref = [0u8; 64]
+    let modes = [image.JpegConversion.Pillow, image.JpegConversion.Scalar]
+    let seed: u64 = 0x517cc1b727220a95u64
+    for mode in modes {
+        for k_after in 2..11u32 {
+            for trial in 0..8u32 {
+                for i in 0..64u64 { coeffs[i] = 0i16 }
+                for k in 0..k_after {
+                    seed ^= seed << 13
+                    seed ^= seed >> 7
+                    seed ^= seed << 17
+                    let v = ((seed & 0x1ffu64).to_i32() - 256).to_i16()
+                    coeffs[image.jpeg.ZIGZAG[k].to_u64()] = v
+                }
+                if (coeffs[0].to_i32() * quant[0] + 8192).to_u32() >= 16384u32 {
+                    coeffs[0] = (trial.to_i32() - 4).to_i16()
+                }
+                for i in 0..64u64 { out_top[i] = 0x5au8; out_ref[i] = 0x5au8 }
+                image.jpeg.idct8_slice_top(coeffs, quant, mode, mut out_top, 0, 8, k_after)
+                image.jpeg.idct8_slice(coeffs[0..64], 0, quant[0..64], mode, mut out_ref, 0, 8)
+                for i in 0..64u64 {
+                    assert out_top[i] == out_ref[i]
+                }
+            }
+        }
+    }
+}
+
+test "l2b render_chunk16_i16 matches rgb8 across all 256 chroma levels" {
+    let y_row = [0u8; 16]
+    let dst_fast = [0u8; 64]
+    let dst_ref = [0u8; 64]
+    for base in 0..16u32 {
+        let cb_arr = [0i16; 16]
+        let cr_arr = [0i16; 16]
+        for i in 0..16u32 {
+            let c = (base * 16 + i).to_i16()
+            cb_arr[i] = c
+            cr_arr[i] = (255 - (base * 16 + i)).to_i16()
+            y_row[i] = if i == 0 { 0u8 } else if i == 15 { 255u8 } else { ((base * 17 + i * 19) & 255).to_u8() }
+        }
+        let cb = std.simd.i16x16.from_array(cb_arr)
+        let cr = std.simd.i16x16.from_array(cr_arr)
+        image.jpeg.render_chunk16_i16(y_row[0..16], 0, mut dst_fast, 0, cb, cr)
+        let (y_lo, y_hi) = image.jpeg.expand16(y_row[0..16], 0)
+        let cb_lo = std.simd.i32x8.from_array([
+            cb_arr[0].to_i32(), cb_arr[1].to_i32(), cb_arr[2].to_i32(), cb_arr[3].to_i32(),
+            cb_arr[4].to_i32(), cb_arr[5].to_i32(), cb_arr[6].to_i32(), cb_arr[7].to_i32(),
+        ])
+        let cb_hi = std.simd.i32x8.from_array([
+            cb_arr[8].to_i32(), cb_arr[9].to_i32(), cb_arr[10].to_i32(), cb_arr[11].to_i32(),
+            cb_arr[12].to_i32(), cb_arr[13].to_i32(), cb_arr[14].to_i32(), cb_arr[15].to_i32(),
+        ])
+        let cr_lo = std.simd.i32x8.from_array([
+            cr_arr[0].to_i32(), cr_arr[1].to_i32(), cr_arr[2].to_i32(), cr_arr[3].to_i32(),
+            cr_arr[4].to_i32(), cr_arr[5].to_i32(), cr_arr[6].to_i32(), cr_arr[7].to_i32(),
+        ])
+        let cr_hi = std.simd.i32x8.from_array([
+            cr_arr[8].to_i32(), cr_arr[9].to_i32(), cr_arr[10].to_i32(), cr_arr[11].to_i32(),
+            cr_arr[12].to_i32(), cr_arr[13].to_i32(), cr_arr[14].to_i32(), cr_arr[15].to_i32(),
+        ])
+        image.jpeg.rgb8(y_lo, cb_lo, cr_lo).store(mut dst_ref, 0)
+        image.jpeg.rgb8(y_hi, cb_hi, cr_hi).store(mut dst_ref, 32)
+        for i in 0..64u64 {
+            assert dst_fast[i] == dst_ref[i]
+        }
+    }
+}
+
+test "l2b fast_ac 11-bit table covers default and length-11 EOB and clears on rebuild" {
+    let dc: Vec<image.jpeg.Huffman> = [image.jpeg.Huffman.empty(), image.jpeg.Huffman.empty(), image.jpeg.Huffman.empty(), image.jpeg.Huffman.empty()]
+    let ac: Vec<image.jpeg.Huffman> = [image.jpeg.Huffman.empty(), image.jpeg.Huffman.empty(), image.jpeg.Huffman.empty(), image.jpeg.Huffman.empty()]
+    image.jpeg.default_huffman(mut dc, mut ac)
+    let tbl = ac[0]
+    image.jpeg.build_prefix(mut tbl)?
+    let saw_11 = false
+    for w in 0..2048u64 {
+        let n = tbl.fast_ac_n[w]
+        assert n <= 11u8
+        if n == 11u8 { saw_11 = true }
+    }
+    assert saw_11
+    // Length-11 EOB (0x00) at code 0b1111_1111_110 after ten 1..10-bit padding symbols.
+    let counts: [u8; 17] = [0; 17]
+    counts[1] = 1
+    counts[2] = 1
+    counts[3] = 1
+    counts[4] = 1
+    counts[5] = 1
+    counts[6] = 1
+    counts[7] = 1
+    counts[8] = 1
+    counts[9] = 1
+    counts[10] = 1
+    counts[11] = 1
+    let syms: Vec<u8> = [0x01u8, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x00]
+    tbl.counts = counts
+    tbl.symbols = move syms
+    image.jpeg.build_prefix(mut tbl)?
+    assert tbl.fast_ac_n[0x7feu64] == 11u8
+    assert ((tbl.fast_ac[0x7feu64] >> 48) & 0xffu64) == 192u64
+    assert tbl.fast_ac_n[0x7ffu64] == 0u8
+}
+
+priv fn count_and_verify_stuffed(bytes: [u8]) -> u64 {
+    let i: u64 = 2
+    while i + 1 < bytes.len {
+        assert bytes[i] == 0xffu8
+        let m = bytes[i + 1]
+        let seg_len = (bytes[i + 2].to_u64() << 8) | bytes[i + 3].to_u64()
+        i += 2 + seg_len
+        if m == 0xdau8 { break }
+    }
+    let stuffed: u64 = 0
+    while i + 2 < bytes.len {
+        if bytes[i] == 0xffu8 {
+            assert bytes[i + 1] == 0x00u8
+            stuffed += 1
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    assert i + 2 == bytes.len && bytes[i] == 0xffu8 && bytes[i + 1] == 0xd9u8
+    stuffed
+}
+
+test "l2b deferred byte stuffing emits valid stuffed scan across 16 KiB stage" {
+    let w: u32 = 256
+    let h: u32 = 256
+    let pixels: Vec<u8> = []
+    let n = w.to_u64() * h.to_u64() * 4
+    let _ = pixels.write_zeroed_u8(n, |mut dst: [u8]| -> u64 {
+        let s: u64 = 0x123456789abcdef1u64
+        let i: u64 = 0
+        while i < n {
+            s ^= s << 13
+            s ^= s >> 7
+            s ^= s << 17
+            dst[i] = (s & 0xff).to_u8()
+            dst[i + 1] = ((s >> 8) & 0xff).to_u8()
+            dst[i + 2] = ((s >> 16) & 0xff).to_u8()
+            dst[i + 3] = 255u8
+            i += 4
+        }
+        n
+    })
+    let img = image.Image { w, h, pixels: move pixels }
+    let jpg420 = image.jpeg.encode_420(img, 100)?
+    let jpg444 = image.jpeg.encode(img, 100)?
+    assert jpg420.len() > 40000 && jpg444.len() > 40000
+    assert count_and_verify_stuffed(jpg420.view_of()) > 50
+    assert count_and_verify_stuffed(jpg444.view_of()) > 50
+    let d420 = image.decode(jpg420.view_of(), image.Caps.default())?
+    let d444 = image.decode(jpg444.view_of(), image.Caps.default())?
+    assert d420.w == w && d420.h == h && d444.w == w && d444.h == h
+}
+
+test "l2b fast encode_420 and encode_444 match across qualities 1..100 and extreme pixels" {
+    let dims: [(u32, u32); 6] = [(1, 1), (8, 8), (16, 16), (17, 13), (32, 24), (33, 33)]
+    let quals: [u32; 9] = [1, 2, 10, 25, 50, 75, 92, 99, 100]
+    let caps = image.Caps.default()
+    for (w, h) in dims {
+        let n = w.to_u64() * h.to_u64() * 4
+        // Pattern 0: all black (-128), 1: all white (+127), 2: high-contrast checkerboard
+        for pat in 0..3u32 {
+            let pix: Vec<u8> = Vec.with_capacity_u8(n)
+            for y in 0..h {
+                for x in 0..w {
+                    let v: u8 = if pat == 0 { 0u8 }
+                        else if pat == 1 { 255u8 }
+                        else if ((x + y) & 1) == 0 { 0u8 } else { 255u8 }
+                    pix.push(v)
+                    pix.push(if pat == 2 { 255u8 - v } else { v })
+                    pix.push(v)
+                    pix.push(255u8)
+                }
+            }
+            let img = image.Image { w, h, pixels: move pix }
+            for q in quals {
+                let j420 = image.jpeg_encode_420(img, q)?
+                let j444 = image.jpeg_encode(img, q)?
+                let _ = count_and_verify_stuffed(j420.view_of())
+                let _ = count_and_verify_stuffed(j444.view_of())
+                let d420 = image.decode(j420.view_of(), caps)?
+                let d444 = image.decode(j444.view_of(), caps)?
+                assert d420.w == w && d420.h == h && d444.w == w && d444.h == h
+            }
+        }
+    }
+}
+
+test "l2b mulhi_u16x16 reciprocal quantization exact for all reachable biased values" {
+    // Verify d in 2..=64 direct (no shift) and d in 65..=255 shift-by-4 on all b <= (8192 + 4*d) >> 3.
+    let checked: u64 = 0
+    for d in 2..256u32 {
+        let mb = (8192u32 + 4u32 * d) >> 3
+        let is_dir = d <= 64u32
+        let rec: u16 = if is_dir { ((65536u32 + d - 1u32) / d).to_u16() }
+            else { ((1048576u32 + d - 1u32) / d).to_u16() }
+        let rv = std.simd.u16x16.splat(rec)
+        let b: u32 = 0
+        while b <= mb {
+            let arr = [0i16; 16]
+            for j in 0..16u32 {
+                let bv = b + j
+                arr[j] = (if bv <= mb { bv } else { mb }).to_i16()
+            }
+            let got = image.jpeg.mulhi_u16x16(std.simd.i16x16.from_array(arr), rv).to_array()
+            for j in 0..16u32 {
+                let bv = arr[j].to_u32()
+                let q = if is_dir { got[j].to_u32() } else { (got[j].to_u32()) >> 4 }
+                assert q == bv / d
+                checked += 1
+            }
+            b += 16
+        }
+    }
+    assert checked > 200_000u64
+}
+
+test "l2b signed_zero_mask32 and block_ac_nz_mask handle extreme i16 and zigzag mapping" {
+    let positions = [0u64; 2048]
+    image.jpeg.init_ac_positions(mut positions)
+    let coeffs = [0i16; 64]
+    // DC-only (including -32768) must yield 0 AC nonzero mask.
+    coeffs[0] = -32768i16
+    assert image.jpeg.block_ac_nz_mask(coeffs[0..64], 0, positions) == 0u64
+    let vals: [i16; 6] = [1i16, -1i16, 256i16, -256i16, 32767i16, -32768i16]
+    for k in 1..64u64 {
+        let slot = image.jpeg.ZIGZAG[k].to_u64()
+        for v in vals {
+            coeffs[slot] = v
+            assert image.jpeg.block_ac_nz_mask(coeffs[0..64], 0, positions) == (1u64 << k)
+            coeffs[slot] = 0i16
+        }
+    }
+    // All 63 AC nonzero -> bits 1..=63 set, bit 0 clear.
+    for i in 1..64u64 { coeffs[i] = -32768i16 }
+    assert image.jpeg.block_ac_nz_mask(coeffs[0..64], 0, positions) == 0xffff_ffff_ffff_fffeu64
+}
+
+test "l2b render_ycc_444_row 16-wide path matches scalar across widths and all chroma pairs" {
+    // Exhaustive green_delta16 identity via render_chunk16_i16 for all 256x256 (cb, cr) at y=128.
+    let y_row = [128u8; 16]
+    let dst = [0u8; 64]
+    for cr in 0..256u32 {
+        let crv = std.simd.i16x16.splat(cr.to_i16())
+        let cbi: u32 = 0
+        while cbi < 256u32 {
+            let cba = [0i16; 16]
+            for j in 0..16u32 { cba[j] = (cbi + j).to_i16() }
+            image.jpeg.render_chunk16_i16(y_row[0..16], 0, mut dst, 0, std.simd.i16x16.from_array(cba), crv)
+            let dr = cr.to_i32() - 128
+            for j in 0..16u32 {
+                let db = (cbi + j).to_i32() - 128
+                let gd = (db * 22554 + dr * 46802 + 32768) >> 16
+                let g = 128 - gd
+                let gc: u8 = if g < 0 { 0u8 } else if g > 255 { 255u8 } else { g.to_u8() }
+                assert dst[j.to_u64() * 4 + 1] == gc
+                assert dst[j.to_u64() * 4 + 3] == 255u8
+            }
+            cbi += 16
+        }
+    }
+    // Width sweep covering <16, exact 16/32/48, and 16+tail boundaries against scalar ycc.
+    let widths: [u32; 9] = [1, 15, 16, 17, 31, 32, 33, 48, 65]
+    let yp = [0u8; 65]; let cbp = [0u8; 65]; let crp = [0u8; 65]
+    for i in 0..65u64 {
+        yp[i] = ((i * 53 + 7) & 255).to_u8()
+        cbp[i] = ((i * 97 + 19) & 255).to_u8()
+        crp[i] = ((i * 131 + 43) & 255).to_u8()
+    }
+    let out_fast = [0u8; 264]
+    for w in widths {
+        for i in 0..264u64 { out_fast[i] = 0xaau8 }
+        image.jpeg.render_ycc_444_row(yp[0..65], 0, cbp[0..65], 0, crp[0..65], 0, w, mut out_fast, 0)
+        for x in 0..w.to_u64() {
+            let yv = yp[x].to_i32()
+            let db = cbp[x].to_i32() - 128
+            let dr = crp[x].to_i32() - 128
+            let rv = yv + ((dr * 91881 + 32768) >> 16)
+            let gv = yv - ((db * 22554 + dr * 46802 + 32768) >> 16)
+            let bv = yv + ((db * 116130 + 32768) >> 16)
+            let rc: u8 = if rv < 0 { 0u8 } else if rv > 255 { 255u8 } else { rv.to_u8() }
+            let gc: u8 = if gv < 0 { 0u8 } else if gv > 255 { 255u8 } else { gv.to_u8() }
+            let bc: u8 = if bv < 0 { 0u8 } else if bv > 255 { 255u8 } else { bv.to_u8() }
+            assert out_fast[x * 4] == rc && out_fast[x * 4 + 1] == gc && out_fast[x * 4 + 2] == bc && out_fast[x * 4 + 3] == 255u8
+        }
+        assert out_fast[w.to_u64() * 4] == 0xaau8
+    }
+}
+
+test "l2b pack_rows8_vecs matches pack_rows8 in Pillow and Scalar modes including extreme wrap" {
+    let rows = [std.simd.i32x8.splat(0); 8]
+    for col in 0..8u64 {
+        let a = [0i32; 8]
+        for r in 0..8u64 {
+            a[r] = ((col * 8 + r).to_i32() - 32) * 37
+        }
+        rows[col] = std.simd.i32x8.from_array(a)
+    }
+    for mode in [image.JpegConversion.Pillow, image.JpegConversion.Scalar] {
+        let ref_rows = image.jpeg.pack_rows8(rows, mode)
+        let (p0145, p2367) = image.jpeg.pack_rows8_vecs(rows, mode)
+        let dst = [0u8; 96]
+        image.jpeg.store_packed_vecs(p0145, p2367, mut dst, 4, 11)
+        for y in 0..8u64 {
+            assert std.bytes.load_u64_le(dst[0..96], 4 + y * 11) == ref_rows[y]
+        }
+    }
+}
+
+test "l2b fast_refill_16 matches unstuffed bytes across 0xff offsets and short tails" {
+    let buf_data: [u8; 16] = [0x12, 0x34, 0xff, 0x00, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0xff, 0x00, 0x33, 0x44]
+    // Test clean 8+ byte spans, spans with 0xff 0x00 in bytes 0..7, and short tails 0..7.
+    for end in 0..17u64 {
+        if end > 0 && buf_data[end - 1] == 0xffu8 { continue }
+        let seg = buf_data[0..end]
+        for start in 0..(end + 1) {
+            if start < end && seg[start] == 0x00u8 { continue }
+            for cnt in [0u64, 1u64, 7u64, 15u64] {
+                let seed_buf: u64 = if cnt == 0 { 0u64 } else { 0xa5a5_0000_0000_0000u64 & ((0xffff_ffff_ffff_ffffu64 << (63u64 - cnt)) << 1u64) }
+                let (af, bf, cf) = image.jpeg.fast_refill_16(seg, start, seed_buf, cnt)?
+                assert af >= start && af <= end && cf >= cnt && cf <= 63 && (cf - cnt) % 8 == 0
+                let ref_at = start
+                let ref_buf = seed_buf
+                let ref_cnt = cnt
+                while ref_at < af {
+                    let b = seg[ref_at]
+                    ref_at += 1
+                    if b == 0xffu8 && ref_at < end && seg[ref_at] == 0x00u8 { ref_at += 1 }
+                    ref_buf |= b.to_u64() << (56u64 - ref_cnt)
+                    ref_cnt += 8
+                }
+                assert ref_at == af && cf == ref_cnt && bf == ref_buf
+                // Verify when 8+ bytes remain and bytes 0..5 have no 0xff, fast path takes 6 bytes.
+                if end >= 8 && start <= end - 8 {
+                    let has_ff = false
+                    for i in 0..6u64 { if seg[start + i] == 0xffu8 { has_ff = true } }
+                    if !has_ff { assert af == start + 6 && cf == cnt + 48 }
+                }
+            }
+        }
+    }
+}
+
+test "w2 render_gray_row matches scalar and guards degenerate bounds" {
+    let widths: [u32; 10] = [0, 1, 7, 15, 16, 17, 31, 32, 33, 65]
+    let plane = [0u8; 70]
+    for i in 0..70u64 { plane[i] = ((i * 73 + 19) & 255).to_u8() }
+    let dst = [0u8; 272]
+    for w in widths {
+        for i in 0..272u64 { dst[i] = 0x55u8 }
+        image.jpeg.render_gray_row(plane[0..70], 3u64, w, mut dst, 4u64)
+        assert dst[0] == 0x55u8 && dst[3] == 0x55u8
+        for x in 0..w.to_u64() {
+            let g = plane[3u64 + x]
+            let at = 4u64 + x * 4u64
+            assert dst[at] == g && dst[at + 1u64] == g && dst[at + 2u64] == g && dst[at + 3u64] == 255u8
+        }
+        assert dst[4u64 + w.to_u64() * 4u64] == 0x55u8
+    }
+    let small = [0xaau8; 8]
+    image.jpeg.render_gray_row(plane[0..70], 0u64, 0xffff_ffffu32, mut small, 0u64)
+    image.jpeg.render_gray_row(plane[0..70], 0xffff_ffff_ffff_ffffu64, 1u32, mut small, 0u64)
+    image.jpeg.render_gray_row(plane[0..70], 0u64, 1u32, mut small, 0xffff_ffff_ffff_ffffu64)
+    image.jpeg.render_gray_row(plane[0..2], 0u64, 3u32, mut small, 0u64)
+    image.jpeg.render_gray_row(plane[0..70], 0u64, 3u32, mut small, 0u64)
+    for i in 0..8u64 { assert small[i] == 0xaau8 }
+}
+
+test "w2 render_ycc_422_row and fancy_h_slice match scalar and guard degenerate bounds" {
+    let widths: [u32; 14] = [0, 1, 2, 3, 4, 5, 16, 17, 18, 19, 20, 33, 34, 65]
+    let yp = [0u8; 72]; let cbp = [0u8; 48]; let crp = [0u8; 48]
+    for i in 0..72u64 { yp[i] = ((i * 53 + 11) & 255).to_u8() }
+    for i in 0..48u64 {
+        cbp[i] = ((i * 97 + 23) & 255).to_u8()
+        crp[i] = ((i * 131 + 41) & 255).to_u8()
+    }
+    let dst = [0u8; 272]
+    for w in widths {
+        let dw = (w + 1u32) / 2u32
+        for i in 0..272u64 { dst[i] = 0x77u8 }
+        image.jpeg.render_ycc_422_row(yp[0..72], 2u64, cbp[0..48], 1u64, crp[0..48], 1u64, w, dw, mut dst, 4u64)
+        for x in 0..w {
+            let xu = x.to_u64()
+            let cb = image.jpeg.fancy_h_slice(cbp[0..48], 1u64, dw, x)
+            let cr = image.jpeg.fancy_h_slice(crp[0..48], 1u64, dw, x)
+            let yv = yp[2u64 + xu].to_i32()
+            let db = cb - 128; let dr = cr - 128
+            let rv = yv + ((dr * 91881 + 32768) >> 16)
+            let gv = yv - ((db * 22554 + dr * 46802 + 32768) >> 16)
+            let bv = yv + ((db * 116130 + 32768) >> 16)
+            let rc: u8 = if rv < 0 { 0u8 } else if rv > 255 { 255u8 } else { rv.to_u8() }
+            let gc: u8 = if gv < 0 { 0u8 } else if gv > 255 { 255u8 } else { gv.to_u8() }
+            let bc: u8 = if bv < 0 { 0u8 } else if bv > 255 { 255u8 } else { bv.to_u8() }
+            let at = 4u64 + xu * 4u64
+            assert dst[at] == rc && dst[at + 1u64] == gc && dst[at + 2u64] == bc && dst[at + 3u64] == 255u8
+        }
+        assert dst[4u64 + w.to_u64() * 4u64] == 0x77u8
+    }
+    assert image.jpeg.fancy_h_slice(cbp[0..4], 0u64, 0u32, 0u32) == 0
+    assert image.jpeg.fancy_h_slice(cbp[0..4], 0u64, 0xffff_ffffu32, 0u32) == 0
+    assert image.jpeg.fancy_h_slice(cbp[0..4], 0xffff_ffff_ffff_ffffu64, 1u32, 0u32) == 0
+    assert image.jpeg.fancy_h_slice(cbp[0..4], 3u64, 2u32, 0u32) == 0
+    let small = [0x33u8; 8]
+    image.jpeg.render_ycc_422_row(yp[0..72], 0u64, cbp[0..48], 0u64, crp[0..48], 0u64, 0xffff_ffffu32, 1u32, mut small, 0u64)
+    image.jpeg.render_ycc_422_row(yp[0..72], 0u64, cbp[0..48], 0u64, crp[0..48], 0u64, 2u32, 0xffff_ffffu32, mut small, 0u64)
+    image.jpeg.render_ycc_422_row(yp[0..72], 0xffff_ffff_ffff_ffffu64, cbp[0..48], 0u64, crp[0..48], 0u64, 2u32, 1u32, mut small, 0u64)
+    image.jpeg.render_ycc_422_row(yp[0..72], 0u64, cbp[0..48], 0u64, crp[0..48], 0u64, 2u32, 0u32, mut small, 0u64)
+    image.jpeg.render_ycc_422_row(yp[0..72], 0u64, cbp[0..48], 0u64, crp[0..48], 0u64, 3u32, 2u32, mut small, 0u64)
+    image.jpeg.render_ycc_422_row(yp[0..72], 0u64, cbp[0..48], 0u64, crp[0..48], 0u64, 1u32, 1u32, mut small, 0xffff_ffff_ffff_ffffu64)
+    for i in 0..8u64 { assert small[i] == 0x33u8 }
+}
+
+test "w2 block_ac_nz_mask_banded and refine_mask_bits_slow and fill_dc8 guards" {
+    let positions = [0u64; 2048]
+    image.jpeg.init_ac_positions(mut positions)
+    let coeffs = [0i16; 64]
+    assert image.jpeg.block_ac_nz_mask_banded(coeffs[0..0], positions, 9u32) == 0u64
+    assert image.jpeg.block_ac_nz_mask_banded(coeffs[0..63], positions, 63u32) == 0u64
+    assert image.jpeg.block_ac_nz_mask(coeffs[0..64], 1u64, positions) == 0u64
+    assert image.jpeg.block_ac_nz_mask(coeffs[0..64], 0xffff_ffff_ffff_ffffu64, positions) == 0u64
+    let vals: [i16; 4] = [1i16, -1i16, 256i16, -32768i16]
+    let band9 = 0x3feu64
+    for k in 1..64u64 {
+        let slot = image.jpeg.ZIGZAG[k].to_u64()
+        for v in vals {
+            coeffs[slot] = v
+            let full = image.jpeg.block_ac_nz_mask_banded(coeffs[0..64], positions, 63u32)
+            assert full == (1u64 << k)
+            let b9 = image.jpeg.block_ac_nz_mask_banded(coeffs[0..64], positions, 9u32) & band9
+            let expect9 = if k <= 9u64 { 1u64 << k } else { 0u64 }
+            assert b9 == expect9
+            coeffs[slot] = 0i16
+        }
+    }
+    let seg: [u8; 4] = [0x80u8, 0u8, 0u8, 0u8]
+    let cshort = [0i16; 63]
+    let failed_short = try { let _ = image.jpeg.refine_mask_bits_slow(seg[0..4], 0u64, 0u64, 0u64, mut cshort, 0u64, 2u64, 1)?; false } catch { err => err is image.Error.Malformed }
+    assert failed_short
+    let failed_base = try { let _ = image.jpeg.refine_mask_bits_slow(seg[0..4], 0u64, 0u64, 0u64, mut coeffs, 0xffff_ffff_ffff_ffffu64, 2u64, 1)?; false } catch { err => err is image.Error.Malformed }
+    assert failed_base
+    let failed_eof = try { let _ = image.jpeg.refine_mask_bits_slow(seg[0..0], 0u64, 0u64, 0u64, mut coeffs, 0u64, 2u64, 1)?; false } catch { err => err is image.Error.Malformed }
+    assert failed_eof
+    let z1 = image.jpeg.ZIGZAG[1].to_u64()
+    coeffs[z1] = 2i16
+    let (_, _, c_after) = image.jpeg.refine_mask_bits_slow(seg[0..4], 0u64, 0u64, 0u64, mut coeffs, 0u64, 2u64, 1)?
+    assert coeffs[z1] == 3i16 && c_after > 0u64
+    let tiny = [0x99u8; 8]
+    image.jpeg.fill_dc8(10i16, 16, .Pillow, mut tiny, 0u64, 0xffff_ffff_ffff_ffffu64)
+    image.jpeg.fill_dc8(10i16, 16, .Pillow, mut tiny, 0xffff_ffff_ffff_ffffu64, 8u64)
+    for i in 0..8u64 { assert tiny[i] == 0x99u8 }
+}
+
+test "w2 decode_baseline 422 and gray stream guards and OutMode append preservation" {
+    let dc = image.jpeg.Huffman { present: true, counts: image.jpeg.DEFAULT_DC_LUMA_COUNTS, symbols: image.jpeg.DEFAULT_DC_SYMBOLS[0..12].to_vec() }
+    let ac = image.jpeg.Huffman { present: true, counts: image.jpeg.DEFAULT_AC_LUMA_COUNTS, symbols: image.jpeg.DEFAULT_AC_LUMA_SYMBOLS[0..162].to_vec() }
+    image.jpeg.build_prefix(mut dc)?
+    image.jpeg.build_prefix(mut ac)?
+    let q = [16u16; 64]
+    let data = [0u8; 16]
+    let dst = [0u8; 68]
+    let meta0 = image.jpeg.Metadata { w: 0u32, h: 1u32, max_h: 2u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+    image.jpeg.decode_baseline_422_stream(data[0..16], image.jpeg.Segment { start: 0u64, end: 16u64 }, meta0, dc, ac, dc, ac, dc, ac, q, q, q, 2u32, 1u32, 1u32, .Pillow, mut dst)?
+    image.jpeg.decode_baseline_gray_stream(data[0..16], image.jpeg.Segment { start: 0u64, end: 16u64 }, meta0, dc, ac, q, 1u32, .Pillow, mut dst)?
+    let bad_seg = try { image.jpeg.decode_baseline_422_stream(data[0..16], image.jpeg.Segment { start: 10u64, end: 5u64 }, image.jpeg.Metadata { w: 16u32, h: 8u32, max_h: 2u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }, dc, ac, dc, ac, dc, ac, q, q, q, 2u32, 1u32, 1u32, .Pillow, mut dst)?; false } catch { err => err is image.Error.Malformed }
+    assert bad_seg
+    let big_w = try { image.jpeg.decode_baseline_422_stream(data[0..16], image.jpeg.Segment { start: 0u64, end: 16u64 }, image.jpeg.Metadata { w: 1_000_000_001u32, h: 1u32, max_h: 2u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }, dc, ac, dc, ac, dc, ac, q, q, q, 2u32, 1u32, 1u32, .Pillow, mut dst)?; false } catch { err => err is image.Error.Malformed }
+    assert big_w
+    let bad_alloc = try { image.jpeg.decode_baseline_422_stream(data[0..16], image.jpeg.Segment { start: 0u64, end: 16u64 }, image.jpeg.Metadata { w: 17u32, h: 1u32, max_h: 2u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }, dc, ac, dc, ac, dc, ac, q, q, q, 3u32, 2u32, 2u32, .Pillow, mut dst)?; false } catch { err => err is image.Error.Malformed }
+    assert bad_alloc
+    let bad_gray_alloc = try { image.jpeg.decode_baseline_gray_stream(data[0..16], image.jpeg.Segment { start: 0u64, end: 16u64 }, image.jpeg.Metadata { w: 17u32, h: 1u32, max_h: 1u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 1u32, progressive: false }, dc, ac, q, 2u32, .Pillow, mut dst)?; false } catch { err => err is image.Error.Malformed }
+    assert bad_gray_alloc
+    let big_gray = try { image.jpeg.decode_baseline_gray_stream(data[0..16], image.jpeg.Segment { start: 0u64, end: 16u64 }, image.jpeg.Metadata { w: 100_000u32, h: 100_000u32, max_h: 1u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 1u32, progressive: false }, dc, ac, q, 0xffff_ffffu32, .Pillow, mut dst)?; false } catch { err => err is image.Error.Malformed }
+    assert big_gray
+    let pix: Vec<u8> = Vec.with_capacity_u8(24u64 * 20u64 * 4u64)
+    for y in 0..20u32 {
+        for x in 0..24u32 {
+            let v: u8 = if ((x + y) & 1u32) == 0u32 { 250u8 } else { 5u8 }
+            pix.push(v); pix.push(255u8 - v); pix.push(((x * 11u32 + y * 13u32) & 255u32).to_u8()); pix.push(255u8)
+        }
+    }
+    let src = image.Image { w: 24u32, h: 20u32, pixels: move pix }
+    for jpg in [image.jpeg.encode(src, 98u32)?, image.jpeg.encode_420(src, 98u32)?, image.jpeg.encode_420(src, 10u32)?] {
+        let fresh = image.decode(jpg.view_of(), image.Caps.default())?
+        let out: Vec<u8> = [0x11u8, 0x22u8, 0x33u8, 0x44u8]
+        let hdr = image.decode_into(jpg.view_of(), image.Caps.default(), mut out)?
+        assert hdr.w == 24u32 && hdr.h == 20u32 && out.len() == 4u64 + fresh.pixels.len()
+        assert out[0] == 0x11u8 && out[1] == 0x22u8 && out[2] == 0x33u8 && out[3] == 0x44u8
+        for i in 0..fresh.pixels.len() { assert out[4u64 + i] == fresh.pixels[i] }
+        let trunc = jpg[0u64..jpg.len() / 2u64]
+        let before = out.len()
+        let fail_trunc = try { let _ = image.decode_into(trunc, image.Caps.default(), mut out)?; false } catch { err => err is image.Error.Malformed }
+        assert fail_trunc && out.len() == before
+    }
+}
+
+test "w3 render centered chroma and cached 4:2:0 quad guards and positive parity" {
+    let sentinel: u8 = 0xa7u8
+    let y16: [u8; 16] = [0, 17, 33, 49, 65, 81, 97, 113, 129, 145, 161, 177, 193, 209, 225, 255]
+    let cba: [i16; 16] = [0, 1, 12, 37, 64, 95, 127, 128, 129, 160, 191, 220, 240, 250, 254, 255]
+    let cra: [i16; 16] = [255, 254, 210, 180, 150, 129, 128, 127, 100, 70, 40, 20, 10, 3, 1, 0]
+    let cbv = std.simd.i16x16.from_array(cba)
+    let crv = std.simd.i16x16.from_array(cra)
+    let c128 = std.simd.i16x16.splat(128i16)
+    let out_ref = [sentinel; 64]
+    let out_cen = [sentinel; 64]
+    image.jpeg.render_chunk16_fast(y16[0..16], 0u64, mut out_ref, 0u64, cbv, crv)
+    image.jpeg.render_chunk16_centered(y16[0..16], 0u64, mut out_cen, 0u64, cbv - c128, crv - c128)
+    for i in 0..64u64 { assert out_cen[i] == out_ref[i] }
+    assert out_cen[0] != sentinel || out_cen[1] != sentinel
+    let short_y = [0u8; 15]
+    let guard_dst = [sentinel; 64]
+    image.jpeg.render_chunk16_centered(short_y[0..15], 0u64, mut guard_dst, 0u64, cbv - c128, crv - c128)
+    image.jpeg.render_chunk16_centered(y16[0..16], 1u64, mut guard_dst, 0u64, cbv - c128, crv - c128)
+    image.jpeg.render_chunk16_centered(y16[0..16], 0xffff_ffff_ffff_ffffu64, mut guard_dst, 0u64, cbv - c128, crv - c128)
+    image.jpeg.render_chunk16_centered(y16[0..16], 0u64, mut guard_dst, 1u64, cbv - c128, crv - c128)
+    image.jpeg.render_chunk16_centered(y16[0..16], 0u64, mut guard_dst, 0xffff_ffff_ffff_ffffu64, cbv - c128, crv - c128)
+    let short_dst = [sentinel; 63]
+    image.jpeg.render_chunk16_centered(y16[0..16], 0u64, mut short_dst, 0u64, cbv - c128, crv - c128)
+    for i in 0..64u64 { assert guard_dst[i] == sentinel }
+    for i in 0..63u64 { assert short_dst[i] == sentinel }
+
+    // chroma_pre16_centered identity against ((3*near + far + [8,7]) >> 4) - 128 across bounds.
+    let near_v = std.simd.i16x16.from_array([0, 0, 1, 2, 127, 128, 255, 500, 511, 512, 700, 888, 1000, 1018, 1019, 1020])
+    let far_v = std.simd.i16x16.from_array([0, 1020, 513, 3, 255, 256, 777, 12, 999, 1, 444, 666, 888, 1019, 1020, 1020])
+    let pre = image.jpeg.chroma_pre16_centered(near_v)
+    let got_c = ((pre + far_v) >> std.simd.i16x16.splat(4i16)).to_array()
+    let na = near_v.to_array(); let fa = far_v.to_array()
+    for i in 0..16u64 {
+        let bias: i32 = if (i & 1u64) == 0u64 { 8 } else { 7 }
+        let exp = ((na[i].to_i32() * 3 + fa[i].to_i32() + bias) >> 4) - 128
+        assert got_c[i].to_i32() == exp
+    }
+
+    // chroma_h16_steps & seed_chroma_h16 guards and positive control.
+    assert image.jpeg.chroma_h16_steps(0u32, 0u32, 0u64) == 0u64
+    assert image.jpeg.chroma_h16_steps(17u32, 9u32, 16u64) == 0u64
+    assert image.jpeg.chroma_h16_steps(18u32, 10u32, 15u64) == 0u64
+    assert image.jpeg.chroma_h16_steps(18u32, 10u32, 16u64) == 1u64
+    assert image.jpeg.chroma_h16_steps(34u32, 18u32, 24u64) == 2u64
+    let hguard = [0x5555i16; 64]
+    let crow = [42u8; 32]
+    let rrow = [173u8; 32]
+    image.jpeg.seed_chroma_h16(crow[0..32], rrow[0..32], 0u64, mut hguard)
+    image.jpeg.seed_chroma_h16(crow[0..32], rrow[0..32], 67_108_865u64, mut hguard)
+    image.jpeg.seed_chroma_h16(crow[0..15], rrow[0..32], 1u64, mut hguard)
+    image.jpeg.seed_chroma_h16(crow[0..32], rrow[0..15], 1u64, mut hguard)
+    let hshort = [0x5555i16; 63]
+    image.jpeg.seed_chroma_h16(crow[0..32], rrow[0..32], 1u64, mut hshort)
+    for i in 0..64u64 { assert hguard[i] == 0x5555i16 }
+    for i in 0..63u64 { assert hshort[i] == 0x5555i16 }
+    image.jpeg.seed_chroma_h16(crow[0..32], rrow[0..32], 1u64, mut hguard)
+    for i in 0..16u64 {
+        assert hguard[i] == 42i16 * 4i16 && hguard[16u64 + i] == 42i16 * 4i16
+        assert hguard[32u64 + i] == 173i16 * 4i16 && hguard[48u64 + i] == 173i16 * 4i16
+    }
+
+    // render_ycc_420_quad_cached, render_ycc_444_row, render_ycc_422_row degenerate guards preserve sentinels.
+    let z = [128u8; 64]
+    let d1 = [sentinel; 256]
+    let h0 = [0x1111i16; 1]
+    image.jpeg.render_ycc_420_quad_cached(z[0..64], z[0..64], z[0..64], z[0..64], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], 0u32, 0u32, 0u64, mut h0, mut d1, 0u64)
+    image.jpeg.render_ycc_420_quad_cached(z[0..64], z[0..64], z[0..64], z[0..64], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], 1_000_000_001u32, 10u32, 0u64, mut h0, mut d1, 0u64)
+    image.jpeg.render_ycc_420_quad_cached(z[0..15], z[0..64], z[0..64], z[0..64], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], 16u32, 8u32, 0u64, mut h0, mut d1, 0u64)
+    image.jpeg.render_ycc_420_quad_cached(z[0..64], z[0..64], z[0..64], z[0..64], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], z[0..32], 16u32, 8u32, 0u64, mut h0, mut d1, 1u64)
+    image.jpeg.render_ycc_444_row(z[0..64], 0u64, z[0..64], 0u64, z[0..64], 0u64, 0u32, mut d1, 0u64)
+    image.jpeg.render_ycc_444_row(z[0..64], 0u64, z[0..64], 0u64, z[0..64], 0u64, 1_000_000_001u32, mut d1, 0u64)
+    image.jpeg.render_ycc_444_row(z[0..64], 49u64, z[0..64], 0u64, z[0..64], 0u64, 16u32, mut d1, 0u64)
+    image.jpeg.render_ycc_444_row(z[0..64], 0u64, z[0..64], 0u64, z[0..64], 0u64, 16u32, mut d1, 200u64)
+    image.jpeg.render_ycc_422_row(z[0..64], 0u64, z[0..32], 0u64, z[0..32], 0u64, 16u32, 8u32, mut d1, 200u64)
+    for i in 0..256u64 { assert d1[i] == sentinel }
+    assert h0[0] == 0x1111i16
+
+    // Positive control: render_ycc_444_row, render_ycc_422_row, and 2-quad rolling cache handoff.
+    let y200 = [200u8; 64]
+    image.jpeg.render_ycc_444_row(y200[0..64], 0u64, z[0..64], 0u64, z[0..64], 0u64, 34u32, mut d1, 0u64)
+    for x in 0..34u64 { assert d1[x * 4u64] == 200u8 && d1[x * 4u64 + 1u64] == 200u8 && d1[x * 4u64 + 2u64] == 200u8 && d1[x * 4u64 + 3u64] == 255u8 }
+    for i in 136..256u64 { assert d1[i] == sentinel }
+    let d422 = [sentinel; 256]
+    image.jpeg.render_ycc_422_row(y200[0..64], 0u64, z[0..32], 0u64, z[0..32], 0u64, 36u32, 18u32, mut d422, 0u64)
+    for x in 0..36u64 { assert d422[x * 4u64] == 200u8 && d422[x * 4u64 + 3u64] == 255u8 }
+    for i in 144..256u64 { assert d422[i] == sentinel }
+    let d420 = [sentinel; 1280]
+    let st = image.jpeg.chroma_h16_steps(36u32, 18u32, 32u64)
+    assert st == 2u64
+    let hc = [0i16; 128]
+    image.jpeg.seed_chroma_h16(z[0..32], z[0..32], st, mut hc)
+    let c200 = [200u8; 32]
+    let c160 = [160u8; 32]
+    image.jpeg.render_ycc_420_quad_cached(y200[0..36], y200[0..36], y200[0..36], y200[0..36], z[0..32], z[0..32], c160[0..32], c200[0..32], z[0..32], z[0..32], z[0..32], z[0..32], 36u32, 18u32, st, mut hc, mut d420, 0u64)
+    // Verify hc now holds horizontal taps for c160 and c200 on Cb (slots 0..15 and 16..31).
+    assert hc[0] == 160i16 * 4i16 && hc[16] == 200i16 * 4i16
+    image.jpeg.render_ycc_420_quad_cached(y200[0..36], y200[0..36], y200[0..36], y200[0..36], c160[0..32], c200[0..32], c200[0..32], c200[0..32], z[0..32], z[0..32], z[0..32], z[0..32], 36u32, 18u32, st, mut hc, mut d420, 576u64)
+    // Row 4 interior pixel (x=10) matches row 4 scalar edge pixel (x=0) since chroma rows are constant.
+    assert d420[576u64 + 40u64] == d420[576u64] && d420[576u64 + 42u64] == d420[576u64 + 2u64]
+    for i in 1152..1280u64 { assert d420[i] == sentinel }
+
+    // Non-constant chroma rows across rolling 2-quad handoff match render_ycc byte-for-byte.
+    let yv_vec: Vec<u8> = Vec.filled<u8>(36u64 * 8u64, 0u8)
+    for r in 0..8u64 {
+        for x in 0..36u64 { yv_vec[r * 36u64 + x] = ((x * 13u64 + r * 37u64 + 19u64) & 255u64).to_u8() }
+    }
+    let cbv_vec: Vec<u8> = Vec.filled<u8>(32u64 * 4u64, 0u8)
+    let crv_vec: Vec<u8> = Vec.filled<u8>(32u64 * 4u64, 0u8)
+    for r in 0..4u64 {
+        for x in 0..32u64 {
+            cbv_vec[r * 32u64 + x] = ((x * 23u64 + r * 53u64 + 11u64) & 255u64).to_u8()
+            crv_vec[r * 32u64 + x] = (255u64 - ((x * 17u64 + r * 41u64 + 11u64) & 255u64)).to_u8()
+        }
+    }
+    let ys = yv_vec.view_of(); let cbs = cbv_vec.view_of(); let crs = crv_vec.view_of()
+    let hc2 = [0i16; 128]
+    image.jpeg.seed_chroma_h16(cbs[0..32], crs[0..32], st, mut hc2)
+    let d420v = [sentinel; 1280]
+    image.jpeg.render_ycc_420_quad_cached(
+        ys[0..36], ys[36..72], ys[72..108], ys[108..144],
+        cbs[0..32], cbs[0..32], cbs[32..64], cbs[64..96],
+        crs[0..32], crs[0..32], crs[32..64], crs[64..96],
+        36u32, 18u32, st, mut hc2, mut d420v, 0u64,
+    )
+    image.jpeg.render_ycc_420_quad_cached(
+        ys[144..180], ys[180..216], ys[216..252], ys[252..288],
+        cbs[32..64], cbs[64..96], cbs[96..128], cbs[96..128],
+        crs[32..64], crs[64..96], crs[96..128], crs[96..128],
+        36u32, 18u32, st, mut hc2, mut d420v, 576u64,
+    )
+    let comps_v: Vec<image.jpeg.Component> = [
+        image.jpeg.Component { id: 1, h: 2, v: 2, tq: 0, actual_x: 5, actual_y: 1, alloc_x: 5, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move yv_vec },
+        image.jpeg.Component { id: 2, h: 1, v: 1, tq: 0, actual_x: 3, actual_y: 1, alloc_x: 4, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move cbv_vec },
+        image.jpeg.Component { id: 3, h: 1, v: 1, tq: 0, actual_x: 3, actual_y: 1, alloc_x: 4, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move crv_vec },
+    ]
+    let plans_v: Vec<image.jpeg.SamplePlan> = [
+        image.jpeg.SamplePlan { stride: 36u64, down_w: 36u32, down_h: 8u32, hr: 1, vr: 1, fancy: true },
+        image.jpeg.SamplePlan { stride: 32u64, down_w: 18u32, down_h: 4u32, hr: 2, vr: 2, fancy: true },
+        image.jpeg.SamplePlan { stride: 32u64, down_w: 18u32, down_h: 4u32, hr: 2, vr: 2, fancy: true },
+    ]
+    let meta_v = image.jpeg.Metadata { w: 36u32, h: 8u32, max_h: 2u32, max_v: 2u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+    let ref_v = image.jpeg.render_ycc(comps_v, plans_v, meta_v)
+    for i in 0..1152u64 { assert d420v[i] == ref_v.pixels[i] }
+    assert d420v[576u64 + 8u64] != d420v[576u64 + 16u64] || d420v[576u64 + 10u64] != d420v[576u64 + 18u64]
+    for i in 1152..1280u64 { assert d420v[i] == sentinel }
+}
+
+test "w3 idct8_slice_top helpers and guards plus refine_mask_bits 64-bit refill and 420 stream guards" {
+    let sentinel: u8 = 0xc3u8
+    let coeffs = [0i16; 256]
+    let quant = [16i32; 64]
+    coeffs[0] = 35i16; coeffs[1] = -19i16; coeffs[8] = 11i16; coeffs[9] = 7i16
+    let tiny = [sentinel; 64]
+    image.jpeg.idct8_slice_top(coeffs, quant, .Pillow, mut tiny, 0u64, 1_000_000_001u64, 2u32)
+    image.jpeg.idct8_slice_top(coeffs, quant, .Scalar, mut tiny, 1u64, 8u64, 2u32)
+    image.jpeg.idct8_slice_top(coeffs, quant, .Pillow, mut tiny, 0xffff_ffff_ffff_ffffu64, 8u64, 10u32)
+    for i in 0..64u64 { assert tiny[i] == sentinel }
+    let cs3 = [1i16; 3]
+    let qs3 = [2i32; 3]
+    let z4 = image.jpeg.load_dequant4(cs3[0..3], qs3[0..3], 0u64).to_array()
+    assert z4[0] == 0 && z4[1] == 0 && z4[2] == 0 && z4[3] == 0
+    let z4b = image.jpeg.load_dequant4(coeffs[0..64], quant[0..64], 61u64).to_array()
+    assert z4b[0] == 0 && z4b[1] == 0 && z4b[2] == 0 && z4b[3] == 0
+    let p4 = image.jpeg.load_dequant4(coeffs[0..64], quant[0..64], 0u64).to_array()
+    assert p4[0] == 35 * 16 && p4[1] == -19 * 16 && p4[2] == 0 && p4[3] == 0
+    let cols4 = image.jpeg.butterfly4_top4_shift11(
+        std.simd.i32x4.from_array([p4[0], p4[1], 0, 0]),
+        std.simd.i32x4.from_array([11 * 16, 7 * 16, 0, 0]),
+        std.simd.i32x4.splat(0), std.simd.i32x4.splat(0),
+    )
+    let (t0, t1, t2, t3) = image.jpeg.transpose_4x8(cols4)
+    assert t2.to_array()[0] == 0 && t3.to_array()[7] == 0 && t0.to_array()[0] != 0 && t1.to_array()[0] != 0
+
+    // Positive control: k_after == 2 and k_after == 10 match idct8_slice across .Pillow and .Scalar.
+    let c2 = [0i16; 256]
+    c2[0] = -24i16; c2[1] = 17i16
+    for mode in [image.JpegConversion.Pillow, image.JpegConversion.Scalar] {
+        let a = [0u8; 64]; let b = [0u8; 64]
+        image.jpeg.idct8_slice_top(c2, quant, mode, mut a, 0u64, 8u64, 2u32)
+        image.jpeg.idct8_slice(c2[0..64], 0u64, quant[0..64], mode, mut b, 0u64, 8u64)
+        for i in 0..64u64 { assert a[i] == b[i] }
+        let c = [0u8; 64]; let d = [0u8; 64]
+        image.jpeg.idct8_slice_top(coeffs, quant, mode, mut c, 0u64, 8u64, 10u32)
+        image.jpeg.idct8_slice(coeffs[0..64], 0u64, quant[0..64], mode, mut d, 0u64, 8u64)
+        for i in 0..64u64 { assert c[i] == d[i] }
+    }
+
+    // refine_mask_bits guard checks + parity against refine_mask_bits_slow across cnt=0,1,16,17,24,56,57,64
+    // for both mask20 (popcount=20) and mask60 (popcount=60, exercising cnt < need on cnt=56/57 SWAR boundary).
+    let seg: [u8; 24] = [
+        0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9au8, 0xbcu8, 0xdeu8, 0xf0u8,
+        0x55u8, 0xaau8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8,
+        0x77u8, 0x88u8, 0x99u8, 0x33u8, 0x44u8, 0x66u8, 0xccu8, 0x22u8,
+    ]
+    let seg_ff: [u8; 24] = [
+        0x12u8, 0x34u8, 0x56u8, 0xffu8, 0x00u8, 0x78u8, 0x9au8, 0xbcu8,
+        0xdeu8, 0xf0u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8,
+        0x77u8, 0x88u8, 0x99u8, 0x33u8, 0x44u8, 0x66u8, 0xccu8, 0x22u8,
+    ]
+    let cf_short = [2i16; 63]
+    let bad_c = try { let _ = image.jpeg.refine_mask_bits(seg[0..24], 0u64, 0u64, 0u64, mut cf_short, 0u64, 2u64, 1)?; false } catch { e => e is image.Error.Malformed }
+    assert bad_c
+    let cf_ok = [2i16; 64]
+    let bad_cnt = try { let _ = image.jpeg.refine_mask_bits(seg[0..24], 0u64, 0u64, 65u64, mut cf_ok, 0u64, 2u64, 1)?; false } catch { e => e is image.Error.Malformed }
+    assert bad_cnt
+    let bad_base = try { let _ = image.jpeg.refine_mask_bits(seg[0..24], 0u64, 0u64, 0u64, mut cf_ok, 1u64, 2u64, 1)?; false } catch { e => e is image.Error.Malformed }
+    assert bad_base
+    let seed_full: u64 = 0xfedc_ba98_7654_3210u64
+    let mask20: u64 = 0x001f_fffeu64
+    let mask60: u64 = 0x1fff_ffff_ffff_fffeu64
+    assert mask60.popcount() == 60u64
+    for mask in [mask20, mask60] {
+        for cnt in [0u64, 1u64, 16u64, 17u64, 24u64, 56u64, 57u64, 64u64] {
+            let seed_buf = if cnt == 0u64 { 0u64 } else { seed_full & (0xffff_ffff_ffff_ffffu64 << (64u64 - cnt)) }
+            for use_ff in [false, true] {
+                let s = if use_ff { seg_ff[0..24] } else { seg[0..24] }
+                let ca = [2i16; 64]; let cb = [2i16; 64]
+                for j in 0..64u64 { if (j & 1u64) == 1u64 { ca[j] = -2i16; cb[j] = -2i16 } }
+                let (af, bf, c_f) = image.jpeg.refine_mask_bits(s, 0u64, seed_buf, cnt, mut ca, 0u64, mask, 1)?
+                let (as_, bs_, c_s) = image.jpeg.refine_mask_bits_slow(s, 0u64, seed_buf, cnt, mut cb, 0u64, mask, 1)?
+                assert af <= 24u64 && as_ <= 24u64
+                for j in 0..64u64 { assert ca[j] == cb[j] }
+                // Low unused bits must remain zero; when cursors align, (bf, c_f) match literally.
+                if c_f < 64u64 { assert (bf & ((1u64 << (64u64 - c_f)) - 1u64)) == 0u64 }
+                if c_s < 64u64 { assert (bs_ & ((1u64 << (64u64 - c_s)) - 1u64)) == 0u64 }
+                if af == as_ { assert bf == bs_ && c_f == c_s }
+                // Verify cnt=56 takes the 1-byte SWAR refill and cnt=57 falls through identically.
+                if mask == mask60 && cnt == 56u64 && !use_ff { assert af == 1u64 && c_f == 4u64 }
+                if mask == mask60 && cnt == 57u64 { assert af == as_ && bf == bs_ && c_f == c_s }
+                // Drain remaining buffered + unstuffed tail bits to verify full bitstream equivalence.
+                let pf = af; let qf = bf; let nf = c_f
+                let ps = as_; let qs = bs_; let ns = c_s
+                while true {
+                    if nf == 0u64 && pf < s.len() {
+                        let b0 = s[pf]; pf += 1u64
+                        if b0 == 0xffu8 && pf < s.len() && s[pf] == 0x00u8 { pf += 1u64 }
+                        qf = b0.to_u64() << 56u64; nf = 8u64
+                    }
+                    if ns == 0u64 && ps < s.len() {
+                        let b0 = s[ps]; ps += 1u64
+                        if b0 == 0xffu8 && ps < s.len() && s[ps] == 0x00u8 { ps += 1u64 }
+                        qs = b0.to_u64() << 56u64; ns = 8u64
+                    }
+                    if nf == 0u64 || ns == 0u64 { assert nf == ns; break }
+                    assert (qf >> 63u64) == (qs >> 63u64)
+                    qf = qf << 1u64; nf -= 1u64
+                    qs = qs << 1u64; ns -= 1u64
+                }
+            }
+        }
+    }
+    // Truncated seg (len < 8) and at >= seg.len() parity and malformed-EOF guards.
+    let seg5: [u8; 5] = [0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9au8]
+    for case_id in [0u32, 1u32, 2u32, 3u32] {
+        let at0 = if case_id == 0u32 { 0u64 } else if case_id == 1u32 { 3u64 } else if case_id == 2u32 { 5u64 } else { 99u64 }
+        let cnt0 = if case_id == 0u32 { 0u64 } else if case_id == 1u32 { 4u64 } else { 8u64 }
+        let buf0 = if cnt0 == 0u64 { 0u64 } else { seed_full & (0xffff_ffff_ffff_ffffu64 << (64u64 - cnt0)) }
+        let mk = if case_id <= 1u32 { 0x0000_01feu64 } else { 0x0000_00feu64 }
+        let ca = [2i16; 64]; let cb = [2i16; 64]
+        let (af, bf, c_f) = image.jpeg.refine_mask_bits(seg5[0..5], at0, buf0, cnt0, mut ca, 0u64, mk, 1)?
+        let (as_, bs_, c_s) = image.jpeg.refine_mask_bits_slow(seg5[0..5], at0, buf0, cnt0, mut cb, 0u64, mk, 1)?
+        assert af == as_ && bf == bs_ && c_f == c_s
+        for j in 0..64u64 { assert ca[j] == cb[j] }
+    }
+    for eof_at in [4u64, 5u64, 99u64] {
+        let eof_mk = if eof_at == 4u64 { 0x0001_fffeu64 } else { 0x0000_0006u64 }
+        let eof_cnt = if eof_at == 4u64 { 0u64 } else { 1u64 }
+        let eof_buf = if eof_cnt == 0u64 { 0u64 } else { 0x8000_0000_0000_0000u64 }
+        let ca = [2i16; 64]; let cb = [2i16; 64]
+        let ff = try { let _ = image.jpeg.refine_mask_bits(seg5[0..5], eof_at, eof_buf, eof_cnt, mut ca, 0u64, eof_mk, 1)?; false } catch { e => e is image.Error.Malformed }
+        let fs = try { let _ = image.jpeg.refine_mask_bits_slow(seg5[0..5], eof_at, eof_buf, eof_cnt, mut cb, 0u64, eof_mk, 1)?; false } catch { e => e is image.Error.Malformed }
+        assert ff && fs
+    }
+
+    // rgba8_to_ycc_420 exact parity on all 8 lanes (corner and mixed pixels).
+    let px = std.simd.i32x8.from_array([
+        0x00_00_00_00, 0x00_ff_ff_ff, 0x00_00_00_ff, 0x00_00_ff_00,
+        0x00_ff_00_00, 0x00_7f_80_81, 0x00_12_34_56, 0x00_fe_01_80,
+    ])
+    let (yv, cbv2, crv2) = image.jpeg.rgba8_to_ycc_420(px)
+    let ya = yv.to_array(); let u_a = cbv2.to_array(); let v_a = crv2.to_array()
+    assert ya[0] == -128i16 && u_a[0] == 0 && v_a[0] == 0
+    assert ya[1] == 127i16 && u_a[1] == 0 && v_a[1] == 0
+    assert ya[2] == -52i16 && u_a[2] == -43 && v_a[2] == 127
+    assert ya[3] == 22i16 && u_a[3] == -84 && v_a[3] == -107
+    assert ya[4] == -99i16 && u_a[4] == 127 && v_a[4] == -21
+    assert ya[5] == 0i16 && u_a[5] == -1 && v_a[5] == 1
+    assert ya[6] == -70i16 && u_a[6] == -23 && v_a[6] == 20
+    assert ya[7] == -60i16 && u_a[7] == 105 && v_a[7] == 43
+
+    // DC-0 packing: secondary packed at length 11 and 15; 16-bit DC-0 and non-zero byte 0x10 stay unpacked.
+    let counts16 = [0u8; 17]
+    counts16[1] = 1u8; counts16[16] = 1u8
+    let syms16: Vec<u8> = [1u8, 0u8]
+    let tbl16 = image.jpeg.Huffman { present: true, counts: counts16, symbols: move syms16 }
+    image.jpeg.build_prefix_opts(mut tbl16, false)?
+    assert tbl16.built && (tbl16.secondary[0] & image.jpeg.HUFF_UNPACKED) != 0u32
+    let counts11 = [0u8; 17]
+    counts11[1] = 1u8; counts11[11] = 1u8
+    let syms11: Vec<u8> = [1u8, 0u8]
+    let tbl11 = image.jpeg.Huffman { present: true, counts: counts11, symbols: move syms11 }
+    image.jpeg.build_prefix_opts(mut tbl11, false)?
+    assert tbl11.built && (tbl11.prefix[512] & image.jpeg.HUFF_SUBTABLE) != 0u32
+    for ext in 0..32u64 {
+        assert (tbl11.secondary[ext] & image.jpeg.HUFF_UNPACKED) == 0u32
+        assert tbl11.secondary[ext] == (11u32 << 24u32)
+    }
+    assert tbl11.secondary[32] == 0u32
+    let counts15 = [0u8; 17]
+    counts15[1] = 1u8; counts15[15] = 1u8
+    let syms15: Vec<u8> = [1u8, 0u8]
+    let tbl15 = image.jpeg.Huffman { present: true, counts: counts15, symbols: move syms15 }
+    image.jpeg.build_prefix_opts(mut tbl15, false)?
+    assert tbl15.built && (tbl15.prefix[512] & image.jpeg.HUFF_SUBTABLE) != 0u32
+    assert (tbl15.secondary[0] & image.jpeg.HUFF_UNPACKED) == 0u32 && tbl15.secondary[0] == (15u32 << 24u32)
+    assert (tbl15.secondary[1] & image.jpeg.HUFF_UNPACKED) == 0u32 && tbl15.secondary[1] == (15u32 << 24u32)
+    assert tbl15.secondary[2] == 0u32
+    let counts2 = [0u8; 17]
+    counts2[1] = 1u8; counts2[2] = 1u8
+    let syms2: Vec<u8> = [0x10u8, 0u8]
+    let tbl2 = image.jpeg.Huffman { present: true, counts: counts2, symbols: move syms2 }
+    image.jpeg.build_prefix_opts(mut tbl2, false)?
+    assert (tbl2.prefix[0] & image.jpeg.HUFF_UNPACKED) != 0u32
+    assert (tbl2.prefix[512] & image.jpeg.HUFF_UNPACKED) == 0u32 && (tbl2.prefix[512] & 0xffffu32) == 0u32
+
+    // decode_baseline_420_stream guards preserve sentinel bytes.
+    let dc = image.jpeg.Huffman { present: true, counts: image.jpeg.DEFAULT_DC_LUMA_COUNTS, symbols: image.jpeg.DEFAULT_DC_SYMBOLS[0..12].to_vec() }
+    let ac = image.jpeg.Huffman { present: true, counts: image.jpeg.DEFAULT_AC_LUMA_COUNTS, symbols: image.jpeg.DEFAULT_AC_LUMA_SYMBOLS[0..162].to_vec() }
+    image.jpeg.build_prefix_opts(mut dc, false)?
+    image.jpeg.build_prefix_opts(mut ac, true)?
+    let q = [16u16; 64]
+    let data = [0u8; 16]
+    let d420g = [sentinel; 256]
+    let d420s = [sentinel; 255]
+    let m0 = image.jpeg.Metadata { w: 0u32, h: 4u32, max_h: 2u32, max_v: 2u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+    image.jpeg.decode_baseline_420_stream(data[0..16], image.jpeg.Segment { start: 0u64, end: 16u64 }, m0, dc, ac, dc, ac, dc, ac, q, q, q, 2u32, 1u32, 1u32, .Pillow, mut d420g)?
+    let bad_h = try { image.jpeg.decode_baseline_420_stream(data[0..16], image.jpeg.Segment { start: 0u64, end: 16u64 }, image.jpeg.Metadata { w: 16u32, h: 6u32, max_h: 2u32, max_v: 2u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }, dc, ac, dc, ac, dc, ac, q, q, q, 2u32, 1u32, 1u32, .Pillow, mut d420g)?; false } catch { e => e is image.Error.Malformed }
+    assert bad_h
+    let bad_ax = try { image.jpeg.decode_baseline_420_stream(data[0..16], image.jpeg.Segment { start: 0u64, end: 16u64 }, image.jpeg.Metadata { w: 16u32, h: 4u32, max_h: 2u32, max_v: 2u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }, dc, ac, dc, ac, dc, ac, q, q, q, 0u32, 1u32, 1u32, .Pillow, mut d420g)?; false } catch { e => e is image.Error.Malformed }
+    assert bad_ax
+    let bad_seg420 = try { image.jpeg.decode_baseline_420_stream(data[0..16], image.jpeg.Segment { start: 12u64, end: 4u64 }, image.jpeg.Metadata { w: 16u32, h: 4u32, max_h: 2u32, max_v: 2u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }, dc, ac, dc, ac, dc, ac, q, q, q, 2u32, 1u32, 1u32, .Pillow, mut d420g)?; false } catch { e => e is image.Error.Malformed }
+    assert bad_seg420
+    let bad_dst420 = try { image.jpeg.decode_baseline_420_stream(data[0..16], image.jpeg.Segment { start: 0u64, end: 16u64 }, image.jpeg.Metadata { w: 16u32, h: 4u32, max_h: 2u32, max_v: 2u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }, dc, ac, dc, ac, dc, ac, q, q, q, 2u32, 1u32, 1u32, .Pillow, mut d420s)?; false } catch { e => e is image.Error.Malformed }
+    assert bad_dst420
+    for i in 0..256u64 { assert d420g[i] == sentinel }
+    for i in 0..255u64 { assert d420s[i] == sentinel }
+
+    // Positive decode control for decode_baseline_420_stream: 32x16 (2 MCUs, steps=1, last_yb quad).
+    let dcp_c = [0u8; 17]; dcp_c[1] = 1u8; dcp_c[2] = 1u8
+    let acp_c = [0u8; 17]; acp_c[1] = 1u8
+    let dc_p = image.jpeg.Huffman { present: true, counts: dcp_c, symbols: [0u8, 1u8] }
+    let ac_p = image.jpeg.Huffman { present: true, counts: acp_c, symbols: [0u8] }
+    image.jpeg.build_prefix_opts(mut dc_p, false)?
+    image.jpeg.build_prefix_opts(mut ac_p, true)?
+    let q_p = [64u16; 64]
+    // Each MCU (24 bits = 0xaa 0x88 0x8a): Y diffs +1,+1,-1,-1 (preds 1,2,1,0), Cb -1, Cr +1, AC EOB.
+    let scan_p: [u8; 8] = [0xaau8, 0x88u8, 0x8au8, 0xaau8, 0x88u8, 0x8au8, 0x00u8, 0x00u8]
+    let meta_p = image.jpeg.Metadata { w: 32u32, h: 16u32, max_h: 2u32, max_v: 2u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+    let d420p = [sentinel; 2176]
+    image.jpeg.decode_baseline_420_stream(scan_p[0..8], image.jpeg.Segment { start: 0u64, end: 8u64 }, meta_p, dc_p, ac_p, dc_p, ac_p, dc_p, ac_p, q_p, q_p, q_p, 4u32, 2u32, 2u32, .Pillow, mut d420p)?
+    let yp_ref: Vec<u8> = Vec.filled<u8>(32u64 * 16u64, 0u8)
+    for y in 0..16u64 {
+        for x in 0..32u64 {
+            let bx = (x >> 3u64) & 1u64
+            let by = y >> 3u64
+            yp_ref[y * 32u64 + x] = if by == 0u64 && bx == 0u64 { 136u8 } else if by == 0u64 { 144u8 } else if bx == 0u64 { 136u8 } else { 128u8 }
+        }
+    }
+    let cbp_ref: Vec<u8> = Vec.filled<u8>(16u64 * 8u64, 0u8)
+    let crp_ref: Vec<u8> = Vec.filled<u8>(16u64 * 8u64, 0u8)
+    for y in 0..8u64 {
+        for x in 0..16u64 {
+            cbp_ref[y * 16u64 + x] = if x < 8u64 { 120u8 } else { 112u8 }
+            crp_ref[y * 16u64 + x] = if x < 8u64 { 136u8 } else { 144u8 }
+        }
+    }
+    let comps_p: Vec<image.jpeg.Component> = [
+        image.jpeg.Component { id: 1, h: 2, v: 2, tq: 0, actual_x: 4, actual_y: 2, alloc_x: 4, alloc_y: 2, quant: [0; 64], quant_latched: true, coeffs: [], plane: move yp_ref },
+        image.jpeg.Component { id: 2, h: 1, v: 1, tq: 0, actual_x: 2, actual_y: 1, alloc_x: 2, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move cbp_ref },
+        image.jpeg.Component { id: 3, h: 1, v: 1, tq: 0, actual_x: 2, actual_y: 1, alloc_x: 2, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move crp_ref },
+    ]
+    let plans_p: Vec<image.jpeg.SamplePlan> = [
+        image.jpeg.SamplePlan { stride: 32u64, down_w: 32u32, down_h: 16u32, hr: 1, vr: 1, fancy: true },
+        image.jpeg.SamplePlan { stride: 16u64, down_w: 16u32, down_h: 8u32, hr: 2, vr: 2, fancy: true },
+        image.jpeg.SamplePlan { stride: 16u64, down_w: 16u32, down_h: 8u32, hr: 2, vr: 2, fancy: true },
+    ]
+    let ref_p = image.jpeg.render_ycc(comps_p, plans_p, meta_p)
+    for i in 0..2048u64 { assert d420p[i] == ref_p.pixels[i] }
+    assert d420p[0] != 128u8 && d420p[3] == 255u8 && d420p[2047] == 255u8
+    for i in 2048..2176u64 { assert d420p[i] == sentinel }
+}
+
+test "w3 render_ycc_420_dst vec fallback when steps exceeds 256" {
+    // render_ycc_420_dst requires meta.h % 4 == 0; width=4128 gives steps=257 (>256 stack cap),
+    // and height=8 exercises both hvec seeding and the rolling 2-quad handoff.
+    let w: u32 = 4128u32
+    let h: u32 = 8u32
+    let down_w: u32 = 2064u32
+    let down_h: u32 = 4u32
+    assert image.jpeg.chroma_h16_steps(w, down_w, down_w.to_u64()) == 257u64
+    let yn = w.to_u64() * 8u64
+    let cn = down_w.to_u64() * 8u64
+    let y0: Vec<u8> = Vec.filled<u8>(yn, 0u8)
+    let y1: Vec<u8> = Vec.filled<u8>(yn, 0u8)
+    let cb0: Vec<u8> = Vec.filled<u8>(cn, 0u8)
+    let cb1: Vec<u8> = Vec.filled<u8>(cn, 0u8)
+    let cr0: Vec<u8> = Vec.filled<u8>(cn, 0u8)
+    let cr1: Vec<u8> = Vec.filled<u8>(cn, 0u8)
+    for r in 0..8u64 {
+        for x in 0..w.to_u64() {
+            let v = ((x * 7u64 + r * 29u64 + 13u64) & 255u64).to_u8()
+            y0[r * w.to_u64() + x] = v
+            y1[r * w.to_u64() + x] = v
+        }
+        for x in 0..down_w.to_u64() {
+            let u = ((x * 11u64 + r * 43u64 + 5u64) & 255u64).to_u8()
+            let v = (255u64 - ((x * 19u64 + r * 31u64 + 11u64) & 255u64)).to_u8()
+            cb0[r * down_w.to_u64() + x] = u
+            cb1[r * down_w.to_u64() + x] = u
+            cr0[r * down_w.to_u64() + x] = v
+            cr1[r * down_w.to_u64() + x] = v
+        }
+    }
+    let meta = image.jpeg.Metadata { w, h, max_h: 2u32, max_v: 2u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+    let comps_ref: Vec<image.jpeg.Component> = [
+        image.jpeg.Component { id: 1, h: 2, v: 2, tq: 0, actual_x: 516, actual_y: 1, alloc_x: 516, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move y0 },
+        image.jpeg.Component { id: 2, h: 1, v: 1, tq: 0, actual_x: 258, actual_y: 1, alloc_x: 258, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move cb0 },
+        image.jpeg.Component { id: 3, h: 1, v: 1, tq: 0, actual_x: 258, actual_y: 1, alloc_x: 258, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move cr0 },
+    ]
+    let plans_ref: Vec<image.jpeg.SamplePlan> = [
+        image.jpeg.SamplePlan { stride: w.to_u64(), down_w: w, down_h: h, hr: 1, vr: 1, fancy: true },
+        image.jpeg.SamplePlan { stride: down_w.to_u64(), down_w, down_h, hr: 2, vr: 2, fancy: true },
+        image.jpeg.SamplePlan { stride: down_w.to_u64(), down_w, down_h, hr: 2, vr: 2, fancy: true },
+    ]
+    let expected = image.jpeg.render_ycc(comps_ref, plans_ref, meta)
+    let comps_fast: Vec<image.jpeg.Component> = [
+        image.jpeg.Component { id: 1, h: 2, v: 2, tq: 0, actual_x: 516, actual_y: 1, alloc_x: 516, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move y1 },
+        image.jpeg.Component { id: 2, h: 1, v: 1, tq: 0, actual_x: 258, actual_y: 1, alloc_x: 258, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move cb1 },
+        image.jpeg.Component { id: 3, h: 1, v: 1, tq: 0, actual_x: 258, actual_y: 1, alloc_x: 258, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move cr1 },
+    ]
+    let out: Vec<u8> = []
+    let (rw, rh) = image.jpeg.render_into(mut comps_fast, meta, image.JpegOptions {}, mut out)?
+    let total = w.to_u64() * h.to_u64() * 4u64
+    assert rw == w && rh == h && out.len() == total && expected.pixels.len() == total
+    assert std.bytes.eq(out.view_of(), expected.pixels.view_of())
+}
+
+test "decode_baseline_444_stream guards preserve sentinel bytes" {
+    let sentinel: u8 = 0xA5u8
+    let dc = image.jpeg.Huffman { present: true, counts: image.jpeg.DEFAULT_DC_LUMA_COUNTS, symbols: image.jpeg.DEFAULT_DC_SYMBOLS[0..12].to_vec() }
+    let ac = image.jpeg.Huffman { present: true, counts: image.jpeg.DEFAULT_AC_LUMA_COUNTS, symbols: image.jpeg.DEFAULT_AC_LUMA_SYMBOLS[0..162].to_vec() }
+    image.jpeg.build_prefix_opts(mut dc, false)?
+    image.jpeg.build_prefix_opts(mut ac, true)?
+    let q = [16u16; 64]
+    let data = [0u8; 16]
+    let dst = [sentinel; 256]
+    let short_dst = [sentinel; 35]
+    let seg_ok = image.jpeg.Segment { start: 0u64, end: 16u64 }
+
+    let m_w0 = image.jpeg.Metadata { w: 0u32, h: 4u32, max_h: 1u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+    let m_h0 = image.jpeg.Metadata { w: 4u32, h: 0u32, max_h: 1u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+    let m_ok = image.jpeg.Metadata { w: 8u32, h: 4u32, max_h: 1u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+    let m_9 = image.jpeg.Metadata { w: 9u32, h: 1u32, max_h: 1u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+    let m_big_w = image.jpeg.Metadata { w: 1_000_000_001u32, h: 1u32, max_h: 1u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+    let m_big_px = image.jpeg.Metadata { w: 100_000u32, h: 100_000u32, max_h: 1u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+
+    image.jpeg.decode_baseline_444_stream(data[0..16], seg_ok, m_w0, dc, ac, dc, ac, dc, ac, q, q, q, 1u32, 1u32, 1u32, .Pillow, mut dst)?
+    image.jpeg.decode_baseline_444_stream(data[0..16], seg_ok, m_h0, dc, ac, dc, ac, dc, ac, q, q, q, 1u32, 1u32, 1u32, .Pillow, mut dst)?
+
+    assert (try { image.jpeg.decode_baseline_444_stream(data[0..16], seg_ok, m_ok, dc, ac, dc, ac, dc, ac, q, q, q, 0u32, 1u32, 1u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_444_stream(data[0..16], seg_ok, m_ok, dc, ac, dc, ac, dc, ac, q, q, q, 1u32, 0u32, 1u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_444_stream(data[0..16], seg_ok, m_ok, dc, ac, dc, ac, dc, ac, q, q, q, 1u32, 1u32, 0u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_444_stream(data[0..16], image.jpeg.Segment { start: 12u64, end: 4u64 }, m_ok, dc, ac, dc, ac, dc, ac, q, q, q, 1u32, 1u32, 1u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_444_stream(data[0..16], image.jpeg.Segment { start: 0u64, end: 17u64 }, m_ok, dc, ac, dc, ac, dc, ac, q, q, q, 1u32, 1u32, 1u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_444_stream(data[0..16], seg_ok, m_big_w, dc, ac, dc, ac, dc, ac, q, q, q, 1u32, 1u32, 1u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_444_stream(data[0..16], seg_ok, m_big_px, dc, ac, dc, ac, dc, ac, q, q, q, 1u32, 1u32, 1u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_444_stream(data[0..16], seg_ok, m_9, dc, ac, dc, ac, dc, ac, q, q, q, 2u32, 2u32, 2u32, .Pillow, mut short_dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_444_stream(data[0..16], seg_ok, m_9, dc, ac, dc, ac, dc, ac, q, q, q, 1u32, 2u32, 2u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_444_stream(data[0..16], seg_ok, m_9, dc, ac, dc, ac, dc, ac, q, q, q, 2u32, 1u32, 2u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_444_stream(data[0..16], seg_ok, m_9, dc, ac, dc, ac, dc, ac, q, q, q, 2u32, 2u32, 1u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_444_stream(data[0..16], seg_ok, m_ok, dc, ac, dc, ac, dc, ac, q, q, q, 8_388_609u32, 1u32, 1u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+
+    for i in 0..256u64 { assert dst[i] == sentinel }
+    for i in 0..35u64 { assert short_dst[i] == sentinel }
+}
+
+test "idct8_slice rejects wrapping stride before writing dst" {
+    let coeffs: [i16; 64] = [0i16; 64]
+    let quant: [i32; 64] = [0i32; 64]
+    coeffs[1] = 1i16
+    quant[1] = 1i32
+    let dst: [u8; 64] = [0xAAu8; 64]
+    image.jpeg.idct8_slice(coeffs[0..64], 0u64, quant[0..64], .Pillow, mut dst[0..64], 0u64, 0x2492_4924_9249_2493u64)
+    for i in 0..64 { assert dst[i] == 0xAAu8 }
+}

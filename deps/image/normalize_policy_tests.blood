@@ -1,0 +1,12 @@
+namespace image
+
+test "normalize transparency uses strict alpha and percentage thresholds" {
+    let source = Image { w: 10, h: 10, pixels: [] }
+    for _ in 0..100u32 { source.pixels.push_bytes([80, 120, 160, 255]) }
+    for i in 0..6u32 { source.pixels[i.to_u64() * 4 + 3] = 249 }
+    assert has_transparency(source)
+    for i in 0..6u32 { source.pixels[i.to_u64() * 4 + 3] = 250 }
+    assert !has_transparency(source)
+    for i in 0..5u32 { source.pixels[i.to_u64() * 4 + 3] = 249 }
+    assert !has_transparency(source)
+}

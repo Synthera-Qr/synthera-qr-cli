@@ -1,0 +1,312 @@
+namespace syntheraqr
+
+priv const LOGO: str = r#"
+   _____             __  __
+  / ___/__  ______  / /_/ /_  ___  _________ _____ ______
+  \__ \/ / / / __ \/ __/ __ \/ _ \/ ___/ __ `/ __ `/ ___/
+ ___/ / /_/ / / / / /_/ / / /  __/ /  / /_/ / /_/ / /
+/____/\__, /_/ /_/\__/_/ /_/\___/_/   \__,_/\__, /_/
+     /____/                                   /_/
+"#
+
+@derive(cli.Command)
+@cli.Command(name: "syntheraqr", about: "Ultra-modern QR code generator with terminal preview")
+struct Args {
+    /// Text or URL to encode
+    @cli.Command(positional: true)
+    text: Option<str>,
+
+    /// Foreground (dot) color, e.g. #0f172a
+    @cli.Command(long: "fg", default: "#0f172a")
+    fg: str,
+
+    /// Secondary foreground color: enables a diagonal fg -> fg2 gradient
+    @cli.Command(long: "fg2")
+    fg2: Option<str>,
+
+    /// Background color, e.g. #f8fafc
+    @cli.Command(long: "bg", default: "#f8fafc")
+    bg: str,
+
+    /// Transparent background
+    @cli.Command(long: "transparent")
+    transparent: bool,
+
+    /// Dot style: rounded, square, dots
+    @cli.Command(long: "style", default: "rounded")
+    style: str,
+
+    /// Error correction level: L, M, Q, H
+    @cli.Command(short: "e", long: "error", default: "M")
+    error: str,
+
+    /// Output size in pixels
+    @cli.Command(short: "s", long: "size", default: "260")
+    size: u64,
+
+    /// Quiet zone in pixels
+    @cli.Command(short: "m", long: "margin", default: "4")
+    margin: u64,
+
+    /// Save to file (png/jpg/jpeg/svg/webp)
+    @cli.Command(short: "o", long: "output")
+    output: Option<str>,
+
+    /// Force output format
+    @cli.Command(short: "f", long: "format")
+    format: Option<str>,
+
+    /// Write image bytes to stdout instead of previewing
+    @cli.Command(long: "stdout")
+    to_stdout: bool,
+
+    /// Skip the terminal preview
+    @cli.Command(long: "no-show")
+    no_show: bool,
+
+    /// Force kitty graphics protocol preview
+    @cli.Command(long: "force-kitty")
+    force_kitty: bool,
+
+    /// Force half-block character preview
+    @cli.Command(long: "force-block")
+    force_block: bool,
+
+    /// Open the saved file with the system viewer
+    @cli.Command(long: "open")
+    open: bool,
+
+    /// Suppress informational messages
+    @cli.Command(short: "q", long: "quiet")
+    quiet: bool,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            provide { std.Unsafe } {
+                provide { QrShim } {
+                    provide { TermShim } {
+                let code: u8 = try {
+                    run()?
+                    0u8
+                } catch {
+                    BadInput {} => { std.sys.Stdio.eprintln("syntheraqr: invalid input"); 1u8 },
+                    std.sys.IoError { kind, path, .. } => {
+                        if path.len() > 0 { std.sys.Stdio.eprintln("syntheraqr: ${kind.message()}: $path") }
+                        else { std.sys.Stdio.eprintln("syntheraqr: ${kind.message()}") }
+                        1u8
+                    },
+                    std.Malformed { at } => { std.sys.Stdio.eprintln("syntheraqr: malformed input at byte $at"); 1u8 },
+                    NotFound {} => { std.sys.Stdio.eprintln("syntheraqr: not found"); 1u8 },
+                    std.sys.Nonzero { .. } => { std.sys.Stdio.eprintln("syntheraqr: command failed"); 1u8 },
+                    _ => { std.sys.Stdio.eprintln("syntheraqr: image encode/decode failed"); 1u8 },
+                }
+                        return code
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Process, QrShim, TermShim, std.Unsafe } fails { BadInput, std.sys.IoError, std.Malformed, NotFound, image.Error, std.sys.Nonzero } {
+    let args_vec: Vec<str> = cli_args()
+    if wants_help(args_vec.view_of()) {
+        std.sys.Stdio.write_out(LOGO)?
+        std.sys.Stdio.write_out("syntheraqr 0.2.0\n\n")?
+        print_help()?
+        return
+    }
+    // quick decode/update handling
+    if args_vec.len() >= 1u64 && args_vec[0u64] == "decode" {
+        if args_vec.len() < 2u64 { fail BadInput {} }
+        let content = decode_file(args_vec[1u64])?
+        std.sys.Stdio.write_out(content)?
+        std.sys.Stdio.write_out("\n")?
+        return
+    }
+    if args_vec.len() >= 1u64 && args_vec[0u64] == "update" {
+        std.sys.Stdio.eprintln("syntheraqr: self-update is not yet implemented in the Blood port; reinstall via the installer")
+        return
+    }
+
+    let parsed: Args = try { cli.parse<Args>(args_vec)? } catch {
+        cli.Usage { kind, message, .. } => {
+            match kind {
+                cli.UsageKind.Help { .. } => { std.sys.Stdio.write_out(LOGO)?; std.sys.Stdio.write_out(message)?; return },
+                cli.UsageKind.Version => { std.sys.Stdio.write_out("syntheraqr 0.2.0\n")?; return },
+                cli.UsageKind.Completion { .. } => { std.sys.Stdio.write_out(message)?; return },
+                cli.UsageKind.Error { .. } => { std.sys.Stdio.eprintln(message); fail BadInput {} },
+            }
+        },
+    }
+
+    let text: str = match parsed.text {
+        .Some(t) => if t.len() > 0 { t } else { prompt_text()? },
+        .None => prompt_text()?,
+    }
+
+    let fg = parse_hex(parsed.fg)?
+    let fg2: Option<[u8; 3]> = match parsed.fg2 {
+        .Some(s) => .Some(parse_hex(s)?),
+        .None => .None,
+    }
+    let bg: Option<[u8; 3]> = if parsed.transparent { .None } else { .Some(parse_hex(parsed.bg)?) }
+    let style = parse_style(parsed.style)?
+    let ecc = parse_ecc(parsed.error)?
+    let size_u: u32 = if parsed.size > 10000u64 { 10000u32 } else { parsed.size.to_u32() }
+    let margin_u: u32 = if parsed.margin > 1000u64 { 1000u32 } else { parsed.margin.to_u32() }
+
+    if parsed.output is .Some(_) && parsed.to_stdout {
+        std.sys.Stdio.eprintln("syntheraqr: cannot use --output and --stdout together")
+        fail BadInput {}
+    }
+    if parsed.open && parsed.output is .None {
+        std.sys.Stdio.eprintln("syntheraqr: --open requires --output")
+        fail BadInput {}
+    }
+
+    let opts = RenderOptions { fg, fg2, bg, style, margin: margin_u, size: size_u }
+    let qr = encode_text(text, ecc)?
+    let img = render(qr, opts)?
+
+    let stdout_tty: bool = term_stdout_is_tty()
+
+    match parsed.output {
+        .Some(path) => {
+            let fmt = match parsed.format {
+                .Some(f) => parse_format(f)?,
+                .None => infer_format(path)?,
+            }
+            let bytes = encode_output(img, fmt, qr, opts)?
+            std.sys.Fs.write(path, bytes)?
+            if !parsed.quiet {
+                let kb: f64 = bytes.len().to_f64() / 1024.0
+                std.sys.Stdio.eprintln("saved $path (${kb} KiB)")
+            }
+            if parsed.open { open_file(path)? }
+        },
+        .None => {
+            if parsed.to_stdout || !stdout_tty {
+                let fmt: OutFormat = match parsed.format { .Some(f) => parse_format(f)?, .None => .Png }
+                let bytes = encode_output(img, fmt, qr, opts)?
+                std.sys.Stdio.write_out(bytes.view_of())?
+                return
+            }
+        },
+    }
+
+    if !parsed.quiet {
+        std.sys.Stdio.eprintln("QR ${qr.size}×${qr.size} modules · ECC ${ecc.label()} · ${size_u} px")
+    }
+
+    if !parsed.no_show && stdout_tty {
+        let disp = RenderOptions { fg: opts.fg, fg2: opts.fg2, bg: opts.bg, style: opts.style, margin: 0u32, size: opts.size }
+        if term_supports_kitty(parsed.force_kitty, parsed.force_block) {
+            let disp2 = RenderOptions { fg: disp.fg, fg2: disp.fg2, bg: disp.bg, style: disp.style, margin: 0u32, size: 512u32 }
+            let img_disp = render(qr, disp2)?
+            let png = image.png_encode(img_disp)?
+            term_transmit_kitty(png.view_of(), 512u32)?
+        } else {
+            let cols: u32 = term_columns()
+            let disp_size: u32 = {
+                let v: u32 = cols * 2u32
+                if v < 32u32 { 32u32 } else { v }
+            }
+            let disp2 = RenderOptions { fg: disp.fg, fg2: disp.fg2, bg: disp.bg, style: disp.style, margin: 0u32, size: disp_size }
+            let img_disp = render(qr, disp2)?
+            print_block(img_disp, cols)?
+        }
+    }
+}
+
+fn cli_args() -> Vec<str> needs { std.sys.Env } {
+    // std.os.args() returns args after program name in Blood; but to be safe use Env args
+    let out: Vec<str> = Vec.new<str>()
+    loop (i: u64 = 0u64) {
+        match std.sys.Env.arg(i) {
+            .Some(a) => { out.push(a); continue(i + 1u64) },
+            .None => break,
+        }
+    }
+    out
+}
+
+fn wants_help(args: [str]) -> bool {
+    let i: u64 = 0u64
+    let saw: bool = false
+    loop (j: u64 = 0u64) {
+        if j >= args.len { break saw }
+        let a: str = args[j]
+        if a == "-h" || a == "--help" || a == "-V" || a == "--version" { break true }
+        continue(j + 1u64)
+    }
+}
+
+fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("Usage: syntheraqr [OPTIONS] [TEXT] [COMMAND]\n\n")?
+    std.sys.Stdio.write_out("Commands:\n  decode <IMAGE>  Decode a QR code image file and print its content\n  update          Check for/apply updates (not yet in Blood port)\n\n")?
+    std.sys.Stdio.write_out("Options:\n")?
+    std.sys.Stdio.write_out("  --fg <HEX>            Foreground color (default #0f172a)\n")?
+    std.sys.Stdio.write_out("  --fg2 <HEX>           Secondary color for diagonal gradient\n")?
+    std.sys.Stdio.write_out("  --bg <HEX>            Background color (default #f8fafc)\n")?
+    std.sys.Stdio.write_out("  --transparent         Transparent background\n")?
+    std.sys.Stdio.write_out("  --style <STYLE>       rounded|square|dots (default rounded)\n")?
+    std.sys.Stdio.write_out("  -e, --error <ECC>     L|M|Q|H (default M)\n")?
+    std.sys.Stdio.write_out("  -s, --size <PX>       Output size in pixels (default 260)\n")?
+    std.sys.Stdio.write_out("  -m, --margin <PX>     Quiet zone in pixels (default 4)\n")?
+    std.sys.Stdio.write_out("  -o, --output <FILE>   Save to file (png/jpg/jpeg/svg/webp)\n")?
+    std.sys.Stdio.write_out("  -f, --format <FMT>    Force output format\n")?
+    std.sys.Stdio.write_out("  --stdout              Write image bytes to stdout\n")?
+    std.sys.Stdio.write_out("  --no-show             Skip terminal preview\n")?
+    std.sys.Stdio.write_out("  --open                Open saved file with system viewer\n")?
+    std.sys.Stdio.write_out("  -q, --quiet           Suppress informational messages\n")?
+    std.sys.Stdio.write_out("  --force-kitty         Force kitty graphics preview\n")?
+    std.sys.Stdio.write_out("  --force-block         Force half-block preview\n")?
+    std.sys.Stdio.write_out("  -h, --help            Print help\n  -V, --version         Print version\n")?
+}
+
+fn prompt_text() -> str needs { std.sys.Stdio, TermShim } fails { std.sys.IoError, BadInput } {
+    if !term_stdin_is_tty() {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.Stdio.read_in(mut buf)?
+            if n == 0u64 { break }
+        }
+        let s = try { std.text.from_utf8(std.bytes.Bytes.into_vec(buf))? } catch { std.Malformed { .. } => fail BadInput {} }
+        let t = s.trim()
+        if t.len() == 0 { fail BadInput {} }
+        return t.clone()
+    }
+    std.sys.Stdio.write_err_bytes("Text to encode: ")?
+    let line = read_line_stdin()?
+    let t = line.trim()
+    if t.len() == 0 { fail BadInput {} }
+    t.clone()
+}
+
+fn read_line_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, BadInput } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0u64 { break }
+        // check for newline
+        let v = buf.view_of()
+        let i: u64 = 0u64
+        let found: bool = false
+        loop (j: u64 = 0u64) {
+            if j >= v.len { break false }
+            if v[j] == 10u8 { break true }
+            continue(j + 1u64)
+        }
+        if found { break }
+        if buf.len() > 1024u64 * 1024u64 { break }
+    }
+    let s = try { buf.to_str()? } catch { std.Malformed { .. } => fail BadInput {} }
+    // trim trailing newline
+    let end: u64 = s.len()
+    if end > 0u64 && s.byte(end - 1u64) == 10u8 { end = end - 1u64 }
+    if end > 0u64 && s.byte(end - 1u64) == 13u8 { end = end - 1u64 }
+    s[0u64..end].clone()
+}

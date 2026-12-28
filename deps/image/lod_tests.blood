@@ -1,0 +1,113 @@
+namespace image.tests
+
+priv fn lod_png(w: u32, h: u32, seed: u32) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            pixels.push(((x + seed) & 255).to_u8())
+            pixels.push(((y * 3) & 255).to_u8())
+            pixels.push(((x ^ y) & 255).to_u8())
+            pixels.push(255)
+        }
+    }
+    image.png_encode(image.Image { w, h, pixels })?
+}
+
+test "LOD selection picks the smallest covering tier and never upscales" {
+    assert image.lod_for(1000, 500, 200, 100) == .Edge(256)
+    assert image.lod_for(1000, 500, 256, 10) == .Edge(256)
+    assert image.lod_for(1000, 500, 257, 10) == .Edge(512)
+    assert image.lod_for(1000, 500, 600, 300) == .Natural
+    assert image.lod_for(100, 80, 10, 10) == .Natural
+    assert image.lod_for(9000, 9000, 5000, 5000) == .Natural
+}
+
+test "LOD sizes keep the aspect ratio" {
+    assert image.lod_size(1000, 500, .Edge(256)) == (256, 128)
+    assert image.lod_size(300, 1000, .Edge(128)) == (38, 128)
+    assert image.lod_size(4000, 1, .Edge(128)) == (128, 1)
+    assert image.lod_size(100, 50, .Edge(512)) == (100, 50)
+    assert image.lod_size(100, 50, .Natural) == (100, 50)
+    assert image.lod_size(129, 2, .Edge(128)) == (128, 2)
+}
+
+test "LOD sizes stay total at the edges of u32" {
+    assert image.lod_size(3_200_000_000, 3_100_000_000, .Edge(3_100_000_000)) == (3_100_000_000, 3_003_125_000)
+    assert image.lod_size(4_294_967_295, 4_294_967_295, .Edge(4_294_967_294)) == (4_294_967_294, 4_294_967_294)
+    assert image.lod_size(100, 50, .Edge(0)) == (0, 0)
+    assert image.lod_size(0, 1000, .Edge(128)) == (0, 1000)
+    assert image.lod_size(1000, 0, .Edge(128)) == (1000, 0)
+}
+
+test "the LOD cache decodes once per content and tier" {
+    let png = lod_png(300, 200, 0)?
+    let cache = image.LodCache.new(image.LodLimits.default())
+    let key = cache.load(png, 100, 60, image.Caps.default())?
+    assert key.lod == .Edge(128)
+    let again = cache.load(png, 120, 10, image.Caps.default())?
+    assert again == key
+    assert cache.stats() == image.LodStats { hits: 1, misses: 1 }
+    let .Some(lod) = cache.get_view(key) else { assert false; return }
+    assert lod.w == 128 && lod.h == 85
+    assert cache.used_bytes() == 128 * 85 * 4
+    let natural = cache.load(png, 400, 400, image.Caps.default())?
+    assert natural.lod == .Natural
+    assert cache.len() == 2
+}
+
+test "the LOD cache evicts the least recently loaded entry" {
+    let a = lod_png(256, 256, 1)?
+    let b = lod_png(256, 256, 2)?
+    let c = lod_png(256, 256, 3)?
+    let cache = image.LodCache.new(image.LodLimits { max_bytes: 2 * 128 * 128 * 4 })
+    let ka = cache.load(a, 128, 128, image.Caps.default())?
+    let kb = cache.load(b, 128, 128, image.Caps.default())?
+    let _ = cache.load(a, 128, 128, image.Caps.default())?
+    let kc = cache.load(c, 128, 128, image.Caps.default())?
+    assert cache.get_view(kb).is_none()
+    assert cache.get_view(ka).is_some() && cache.get_view(kc).is_some()
+    assert cache.stats() == image.LodStats { hits: 1, misses: 3, evictions: 1, evicted_bytes: 128 * 128 * 4 }
+    assert cache.used_bytes() == 2 * 128 * 128 * 4
+}
+
+test "the LOD cache honours its entry limit" {
+    let cache = image.LodCache.new(image.LodLimits { max_entries: 1 })
+    let ka = cache.load(lod_png(20, 10, 1)?, 20, 10, image.Caps.default())?
+    let kb = cache.load(lod_png(20, 10, 2)?, 20, 10, image.Caps.default())?
+    assert cache.len() == 1
+    assert cache.get_view(ka).is_none() && cache.get_view(kb).is_some()
+    assert cache.used_bytes() == 20 * 10 * 4
+}
+
+test "a LOD cache without entries refuses every load before decoding" {
+    let cache = image.LodCache.new(image.LodLimits { max_entries: 0 })
+    assert (try cache.load(lod_png(20, 10, 1)?, 20, 10, image.Caps.default())) is .Err(.PixelLimit { w: 20, h: 10 })
+    assert cache.len() == 0 && cache.used_bytes() == 0
+    assert cache.stats() == image.LodStats {}
+}
+
+test "equal bytes share a content key and different bytes do not" {
+    let a = lod_png(20, 10, 1)?
+    let b = lod_png(20, 10, 2)?
+    assert image.ContentDigest.of(a) == image.ContentDigest.of(a.clone())
+    assert image.ContentDigest.of(a) != image.ContentDigest.of(b)
+}
+
+test "the LOD budget refuses oversized sources and rasters before decoding" {
+    let png = lod_png(300, 200, 0)?
+    let cache = image.LodCache.new(image.LodLimits { max_bytes: 1024 })
+    assert (try cache.load(png, 100, 100, image.Caps.default())) is .Err(.PixelLimit { w: 128, h: 85 })
+    let roomy = image.LodCache.new(image.LodLimits.default())
+    assert (try roomy.load(png, 100, 100, image.Caps { max_pixels: 1000 })) is .Err(.PixelLimit { w: 300, h: 200 })
+    assert cache.len() == 0 && roomy.len() == 0
+    assert cache.stats() == image.LodStats {}
+}
+
+test "lod_evict does not overflow u64 when incoming is near u64::MAX" {
+    let png = lod_png(4, 4, 1)?
+    let cache = image.LodCache.new(image.LodLimits { max_entries: 4, max_bytes: 1024 })
+    let _ = cache.load(png, 4, 4, image.Caps.default())?
+    assert cache.len() == 1
+    image.lod_evict(mut cache, std.u64.MAX)
+    assert cache.len() == 0
+}

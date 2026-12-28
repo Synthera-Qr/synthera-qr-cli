@@ -1,0 +1,10 @@
+/// Exported C and WebAssembly ABI entry points over pure `pkg/image`.
+Package {
+    name: "image.cabi"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "image" }
+    ]
+    ffi: Ffi { symbols: ["img_*"] }
+}

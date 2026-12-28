@@ -1,0 +1,212 @@
+namespace image.tests
+
+test "resampling RGBA matches Pillow 13 at edges and fractional alpha" {
+    let source = image.Image { w: 3, h: 2, pixels: [
+        255, 0, 0, 0, 0, 0, 255, 255, 127, 5, 42, 180,
+        255, 255, 0, 0, 15, 90, 128, 29, 40, 30, 10, 100,
+    ] }
+    let filters: [image.Filter; 8] = [.Lanczos, .Nearest, .Bilinear, .Bicubic, .Box, .Hamming, .Mks2013, .Mks2021]
+    let oracle: [[u8; 8]; 8] = [
+        [0, 10, 255, 50, 59, 13, 114, 151],
+        [255, 255, 0, 0, 40, 30, 10, 100],
+        [4, 9, 240, 54, 61, 12, 110, 141],
+        [0, 10, 255, 50, 61, 13, 111, 146],
+        [3, 10, 240, 72, 96, 14, 30, 140],
+        [6, 12, 242, 40, 70, 12, 90, 141],
+        [0, 10, 255, 49, 59, 13, 112, 150],
+        [0, 10, 255, 49, 59, 13, 112, 149],
+    ]
+    for i in 0..8u64 {
+        let resized = image.resample(source, 2, 1, filters[i])?
+        assert std.bytes.eq(resized.pixels, oracle[i])
+    }
+    let column = image.resample(source, 3, 1, .Lanczos)?
+    assert column.pixels == [0u8, 0, 0, 0, 1, 8, 242, 142, 96, 14, 30, 140]
+    assert image.resample(source, 3, 2, .Lanczos)?.pixels == source.pixels
+}
+
+test "resampling validates both buffers and dimensions before building plans" {
+    let frame = image.Image { w: 1, h: 1, pixels: [0, 1, 2, 3] }
+    assert (try image.resample(frame, 0, 1, .Nearest)) is .Err(.Unsupported)
+    assert (try image.resample(frame, 100000, 100000, .Lanczos)) is .Err(.PixelLimit { .. })
+    assert (try image.resample(frame, 32000000, 1, .Bilinear)) is .Err(.PixelLimit { .. })
+    let short = image.Image { w: 2, h: 1, pixels: [0, 1, 2, 3] }
+    assert (try image.resample(short, 1, 1, .Nearest)) is .Err(.Malformed)
+}
+
+test "Lanczos rounds all four shared windows and the tail like Pillow" {
+    let pixels: Vec<u8> = []
+    for i in 0..140u32 { pixels.push((i * 29 + (i / 5) * 37 + i * i * 3).to_u8()) }
+    let source = image.Image { w: 7, h: 5, pixels }
+    let actual = image.resample(source, 5, 3, .Lanczos)?
+    let expected: [u8; 60] = [
+        36, 115, 113, 126, 194, 22, 106, 139, 103, 132, 94, 189, 137, 148, 92, 160, 79, 172, 167, 93,
+        91, 127, 199, 78, 79, 63, 163, 64, 172, 195, 120, 102, 191, 180, 115, 137, 93, 111, 115, 82,
+        87, 162, 167, 102, 100, 175, 204, 182, 143, 247, 104, 105, 105, 96, 114, 191, 250, 5, 120, 51,
+    ]
+    assert std.bytes.eq(actual.pixels, expected)
+}
+
+@overflow(wrap)
+priv fn scalar_apply_row(src: [u8], dst_w: u32, src_w: u32, h: u32, filter: image.Filter) -> image.Image fails { image.Error } {
+    let scale = src_w.to_f32().to_f64() / dst_w.to_f64()
+    let stretch = std.f64.max(1.0, scale)
+    let inverse = 1.0 / stretch
+    let reach = (if filter == .Lanczos { 3.0 } else if filter == .Bicubic { 2.0 } else { 1.0 }) * stretch
+    let out: Vec<u8> = Vec.filled((dst_w * h * 4).to_u64(), 0)
+    for y in 0..h {
+        for ox in 0..dst_w {
+            let center = (ox.to_f64() + 0.5) * scale
+            let first = std.f64.max(0.0, center - reach + 0.5).to_u32()
+            let end = std.f64.min(src_w.to_f64(), center + reach + 0.5).to_u32()
+            let total: f64 = 0.0
+            for i in first..end {
+                let d = (i.to_f64() - center + 0.5) * inverse
+                let x = if d < 0.0 { -d } else { d }
+                let w = if filter == .Lanczos {
+                    if x == 0.0 { 1.0 } else if x < 3.0 {
+                        let a = std.f64.PI * x
+                        let b = a / 3.0
+                        (std.f64.sin(a) / a) * (std.f64.sin(b) / b)
+                    } else { 0.0 }
+                } else if filter == .Bicubic {
+                    if x < 1.0 { ((1.5 * x - 2.5) * x) * x + 1.0 }
+                    else if x < 2.0 { (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5 }
+                    else { 0.0 }
+                } else {
+                    if x < 1.0 { 1.0 - x } else { 0.0 }
+                }
+                total += w
+            }
+            let sums = [1i32 << 21; 4]
+            for i in first..end {
+                let d = (i.to_f64() - center + 0.5) * inverse
+                let x = if d < 0.0 { -d } else { d }
+                let fv = if filter == .Lanczos {
+                    if x == 0.0 { 1.0 } else if x < 3.0 {
+                        let a = std.f64.PI * x
+                        let b = a / 3.0
+                        (std.f64.sin(a) / a) * (std.f64.sin(b) / b)
+                    } else { 0.0 }
+                } else if filter == .Bicubic {
+                    if x < 1.0 { ((1.5 * x - 2.5) * x) * x + 1.0 }
+                    else if x < 2.0 { (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5 }
+                    else { 0.0 }
+                } else {
+                    if x < 1.0 { 1.0 - x } else { 0.0 }
+                }
+                let kw = if total == 0.0 { 0 } else { (fv / total * 4194304.0).round().to_i32() }
+                let p_at = (y.to_u64() * src_w.to_u64() + i.to_u64()) * 4
+                for c in 0..4u64 { sums[c] += src[p_at + c].to_i32() * kw }
+            }
+            let d_at = (y.to_u64() * dst_w.to_u64() + ox.to_u64()) * 4
+            for c in 0..4u64 {
+                let v = sums[c] >> 22
+                out[d_at + c] = if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+            }
+        }
+    }
+    image.Image { w: dst_w, h, pixels: move out }
+}
+
+priv fn transpose_rgba(img: view image.Image) -> image.Image {
+    let out: Vec<u8> = Vec.filled((img.w * img.h * 4).to_u64(), 0)
+    for y in 0..img.h {
+        for x in 0..img.w {
+            let s = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4
+            let d = (x.to_u64() * img.h.to_u64() + y.to_u64()) * 4
+            for c in 0..4u64 { out[d + c] = img.pixels[s + c] }
+        }
+    }
+    image.Image { w: img.h, h: img.w, pixels: move out }
+}
+
+priv fn scalar_pillow_oracle(source: view image.Image, w: u32, h: u32, filter: image.Filter) -> image.Image fails { image.Error } {
+    if w == source.w && h == source.h { return image.Image { w, h, pixels: source.pixels.clone() } }
+    let has_alpha = false
+    for i in 0..(source.w * source.h).to_u64() {
+        if source.pixels[i * 4 + 3] != 255 { has_alpha = true }
+    }
+    let work: Vec<u8> = if has_alpha {
+        let pm: Vec<u8> = Vec.filled(source.pixels.len(), 0)
+        for i in 0..(source.w * source.h).to_u64() {
+            let at = i * 4
+            let a = source.pixels[at + 3].to_u32()
+            for c in 0..3u64 {
+                let t = source.pixels[at + c].to_u32() * a + 128
+                pm[at + c] = ((t + (t >> 8)) >> 8).to_u8()
+            }
+            pm[at + 3] = a.to_u8()
+        }
+        pm
+    } else {
+        source.pixels.clone()
+    }
+    let ready = image.Image { w: source.w, h: source.h, pixels: move work }
+    let dy = source.h.to_i64() - h.to_i64()
+    let dx = source.w.to_i64() - w.to_i64()
+    let out = if w == source.w || (h != source.h && dy > 0 && dy > dx * 2) {
+        let tr = transpose_rgba(ready)
+        let rows = transpose_rgba(scalar_apply_row(tr.pixels, h, source.h, source.w, filter)?)
+        if w == source.w { rows } else { scalar_apply_row(rows.pixels, w, rows.w, rows.h, filter)? }
+    } else {
+        let cols = scalar_apply_row(ready.pixels, w, source.w, source.h, filter)?
+        if h == source.h { cols } else {
+            let tr = transpose_rgba(cols)
+            transpose_rgba(scalar_apply_row(tr.pixels, h, cols.h, cols.w, filter)?)
+        }
+    }
+    if has_alpha {
+        for i in 0..(w * h).to_u64() {
+            let at = i * 4
+            let a = out.pixels[at + 3].to_u32()
+            let k = if a == 0 { 65536u32 } else { (255 * 65536 + a - 1) / a }
+            for c in 0..3u64 {
+                let v = (out.pixels[at + c].to_u32() * k) >> 16
+                out.pixels[at + c] = if v > 255 { 255 } else { v.to_u8() }
+            }
+        }
+    }
+    out
+}
+
+test "SIMD Q22 Lanczos, Bicubic, and Bilinear match scalar Pillow 13 oracle across 1x1, odd widths, and alpha" {
+    let cases = [
+        (1u32, 1u32, 1u32, 1u32),
+        (1u32, 1u32, 7u32, 5u32),
+        (7u32, 5u32, 1u32, 1u32),
+        (19u32, 13u32, 1u32, 1u32),
+        (37u32, 23u32, 19u32, 11u32),
+        (19u32, 11u32, 37u32, 23u32),
+        (33u32, 17u32, 17u32, 5u32),
+        (9u32, 27u32, 7u32, 6u32),
+    ]
+    for alpha_mode in [0u32, 1, 2] {
+        for dims in cases {
+            let sw = dims.0
+            let sh = dims.1
+            let dw = dims.2
+            let dh = dims.3
+            let pixels: Vec<u8> = Vec.with_capacity_u8((sw * sh * 4).to_u64())
+            for i in 0..sw * sh {
+                pixels.push(((i * 73 + 19) & 255).to_u8())
+                pixels.push(((i * 41 + 107) & 255).to_u8())
+                pixels.push(((233u32.wrapping_sub(i * 59)) & 255).to_u8())
+                let a: u8 = if alpha_mode == 0 {
+                    255
+                } else if alpha_mode == 1 {
+                    if i % 7 == 0 { 0 } else if i % 3 == 0 { 255 } else { ((i * 31 + 7) & 255).to_u8() }
+                } else {
+                    ((i * 97) & 255).to_u8()
+                }
+                pixels.push(a)
+            }
+            let src = image.Image { w: sw, h: sh, pixels: move pixels }
+            for filter in [image.Filter.Lanczos, image.Filter.Bicubic, image.Filter.Bilinear] {
+                let got = image.resample(src, dw, dh, filter)?
+                let want = scalar_pillow_oracle(src, dw, dh, filter)?
+                assert got.w == dw && got.h == dh && std.bytes.eq(got.pixels, want.pixels)
+            }
+        }
+    }
+}

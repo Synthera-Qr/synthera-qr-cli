@@ -1,0 +1,75 @@
+namespace syntheraqr
+
+pub struct BadInput {}
+
+pub fn parse_hex(s: str) -> [u8; 3] fails { BadInput } {
+    let t = s.trim()
+    let start: u64 = if t.len() > 0u64 && t.byte(0u64) == 35u8 { 1u64 } else { 0u64 }
+    let hex = t[start..t.len()]
+    if hex.len() == 3u64 {
+        let r = hex_nibble(hex.byte(0u64))?
+        let g = hex_nibble(hex.byte(1u64))?
+        let b = hex_nibble(hex.byte(2u64))?
+        return [r * 17u8, g * 17u8, b * 17u8]
+    }
+    if hex.len() == 6u64 {
+        let r = (hex_nibble(hex.byte(0u64))? * 16u8) + hex_nibble(hex.byte(1u64))?
+        let g = (hex_nibble(hex.byte(2u64))? * 16u8) + hex_nibble(hex.byte(3u64))?
+        let b = (hex_nibble(hex.byte(4u64))? * 16u8) + hex_nibble(hex.byte(5u64))?
+        return [r, g, b]
+    }
+    fail BadInput {}
+}
+
+fn hex_nibble(b: u8) -> u8 fails { BadInput } {
+    if b >= 48u8 && b <= 57u8 { return b - 48u8 }
+    if b >= 97u8 && b <= 102u8 { return b - 97u8 + 10u8 }
+    if b >= 65u8 && b <= 70u8 { return b - 65u8 + 10u8 }
+    fail BadInput {}
+}
+
+pub fn parse_style(s: str) -> DotStyle fails { BadInput } {
+    let t = std.text.lower(s.trim())
+    if t == "rounded" { return .Rounded }
+    if t == "square" { return .Square }
+    if t == "dots" { return .Dots }
+    fail BadInput {}
+}
+
+pub fn parse_ecc(s: str) -> Ecc fails { BadInput } {
+    let t = std.text.lower(s.trim())
+    if t == "l" || t == "low" { return .Low }
+    if t == "m" || t == "medium" { return .Medium }
+    if t == "q" || t == "quartile" { return .Quartile }
+    if t == "h" || t == "high" { return .High }
+    fail BadInput {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutFormat { Png, Jpg, Svg, Webp }
+
+pub fn parse_format(s: str) -> OutFormat fails { BadInput } {
+    let t = std.text.lower(s.trim())
+    if t == "png" { return .Png }
+    if t == "jpg" || t == "jpeg" { return .Jpg }
+    if t == "svg" { return .Svg }
+    if t == "webp" { return .Webp }
+    fail BadInput {}
+}
+
+pub fn infer_format(path: str) -> OutFormat fails { BadInput } {
+    let ext = try { std.path.extension(path)? } catch { NotFound {} => fail BadInput {} }
+    parse_format(ext)?
+}
+
+pub fn open_file(path: str) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero } {
+    if std.os.target() is .MacOs {
+        let cmd = std.sys.command("open")
+        std.sys.arg(mut cmd, path)
+        let _ = std.sys.Process.run(cmd)?
+        return
+    }
+    let cmd = std.sys.command("xdg-open")
+    std.sys.arg(mut cmd, path)
+    let _ = std.sys.Process.run(cmd)?
+}

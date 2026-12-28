@@ -1,0 +1,23 @@
+namespace syntheraqr
+
+pub fn decode_file(path: str) -> str needs { std.sys.Fs, QrShim, std.Unsafe } fails { std.sys.IoError, NotFound, BadInput, image.Error } {
+    let bytes = std.sys.Fs.read(path)?
+    decode_bytes(bytes.view_of())?
+}
+
+pub fn decode_bytes(bytes: [u8]) -> str needs { QrShim, std.Unsafe } fails { NotFound, BadInput, image.Error } {
+    let img = image.decode(bytes, image.Caps.default())?
+    // convert to luma
+    let gray: Vec<u8> = Vec.with_capacity<u8>(img.w.to_u64() * img.h.to_u64())
+    loop (i: u64 = 0u64) {
+        if i + 4u64 > img.pixels.len() { break }
+        let r: u32 = img.pixels[i].to_u32()
+        let g: u32 = img.pixels[i + 1u64].to_u32()
+        let b: u32 = img.pixels[i + 2u64].to_u32()
+        // luma
+        let y: u32 = (r * 30u32 + g * 59u32 + b * 11u32) / 100u32
+        gray.push(if y > 255u32 { 255u8 } else { y.to_u8() })
+        continue(i + 4u64)
+    }
+    decode_image_luma(gray.view_of(), img.w, img.h)?
+}

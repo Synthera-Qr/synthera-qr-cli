@@ -1,0 +1,38 @@
+namespace image.cabi
+
+/// Writes width, height, format, source channels, and the alpha hint into a caller-owned
+/// 16-byte little-endian record. No allocation is proportional to image dimensions.
+@export("img_probe")
+pub fn c_probe(bytes: [u8], max_pixels: u32, mut out: [u8]) -> i32 {
+    image.abi.c_probe(bytes, max_pixels, mut out)
+}
+
+/// Normalized content is returned in caller-owned storage: zero means unchanged, a positive
+/// value is the encoded byte count, and a negative value is the negated probe-style status.
+/// Size errors also leave width/height/input-base64-length in the 16-byte output record.
+@export("img_normalize")
+pub fn c_normalize(
+    bytes: [u8],
+    max_width: u32,
+    max_height: u32,
+    max_base64_bytes: u64,
+    max_pixels: u32,
+    auto_resize: bool,
+    background: u32,
+    mut out: [u8],
+) -> i64 {
+    image.abi.c_normalize(
+        bytes,
+        max_width,
+        max_height,
+        max_base64_bytes,
+        max_pixels,
+        auto_resize,
+        background,
+        mut out,
+    )
+}
+
+/// Keep-alive root for builds rooted at the ABI package.
+@export("img_root")
+pub fn c_root() -> u32 { 0x424c_4931 }

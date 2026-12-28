@@ -1,0 +1,62 @@
+/// Unit tests for internal `flatten` and `resize` helpers.
+namespace image
+
+priv fn resize_test_pattern(width: u32, height: u32) -> Vec<u8> {
+    let pixels = Vec.with_capacity_u8(width.to_u64() * height.to_u64() * 4)
+    for y in 0..height {
+        for x in 0..width {
+            pixels.push(((x * 70 + y * 20) & 255).to_u8())
+            pixels.push(((100 + x * 10 + y * 5) & 255).to_u8())
+            pixels.push(((200 - x.to_i32() * 20 - y.to_i32() * 10) & 255).to_u8())
+            pixels.push(if (x + y) % 5 == 0 { 128 } else { 255 })
+        }
+    }
+    pixels
+}
+
+test "matte rounds down at remainder 127 in vector and tail" {
+    let source = Image { w: 5, h: 1, pixels: [127, 128, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 127, 128, 255, 1] }
+    let flat = flatten_rgba(source, 0)?
+    assert flat.pixels[0] == 0 && flat.pixels[1] == 1 && flat.pixels[2] == 1
+    assert flat.pixels[16] == 0 && flat.pixels[17] == 1 && flat.pixels[18] == 1
+}
+
+test "f64 and i16x16.madd resize match i64 for prime sizes and alpha" {
+    for opaque_case in [false, true] {
+        for dimensions in [
+            (2u32, 24u32, 1u32, 6u32), (3u32, 7u32, 2u32, 5u32),
+            (4u32, 3u32, 1u32, 2u32), (5u32, 17u32, 3u32, 4u32),
+            (37u32, 19u32, 17u32, 11u32), (17u32, 11u32, 29u32, 13u32),
+            (67u32, 31u32, 19u32, 13u32), (19u32, 13u32, 41u32, 23u32),
+            (23u32, 1u32, 1u32, 1u32), (1u32, 1u32, 9u32, 7u32),
+        ] {
+            let pixels = resize_test_pattern(dimensions.0, dimensions.1)
+            if opaque_case {
+                for i in 0..dimensions.0 * dimensions.1 { pixels[i.to_u64() * 4 + 3] = 255 }
+            }
+            let source = image.Image { w: dimensions.0, h: dimensions.1, pixels: move pixels }
+            let fast = resize_with_cap(source, dimensions.2, dimensions.3, DEFAULT_MAX_PIXELS)?
+            let reference = image.tests.resize_test_i64(source, dimensions.2, dimensions.3)?
+            assert std.bytes.eq(fast.pixels, reference.pixels)
+        }
+    }
+}
+
+test "f64 precision guard rejects an out-of-range synthetic kernel" {
+    assert !resize_f64_safe(16384 * 1000, 16384 * 10)
+    assert resize_f64_safe(16384, 16384)
+}
+
+test "resize bounds a narrow strip's coefficient plan (including i16 weights) before allocation" {
+    let source = Image { w: 1, h: 1, pixels: [1, 2, 3, 255] }
+    // 1x1 -> 3,200,000x1 needs 3,200,000 * (12 + 8 + 2) = 70,400,000 bytes > PLAN_BYTES (67,108,864).
+    let horiz: Result<Image, Error> = try { .Ok(resize(source, 3_200_000, 1)?) } catch { e => .Err(e) }
+    assert horiz is .Err(.PixelLimit { w: 3_200_000, h: 1 })
+    let vert: Result<Image, Error> = try { .Ok(resize(source, 1, 3_200_000)?) } catch { e => .Err(e) }
+    assert vert is .Err(.PixelLimit { w: 1, h: 3_200_000 })
+    // Exact 1-tap ceiling: 3,050,402 * 22 = 67,108,844 <= PLAN_BYTES, while 3,050,403 * 22 = 67,108,866 > PLAN_BYTES.
+    let edge: Result<Kernel, Error> = try { .Ok(kernel(1, 3_050_403, 3_050_403, 1, .None)?) } catch { e => .Err(e) }
+    assert edge is .Err(.PixelLimit { w: 3_050_403, h: 1 })
+    let wide: Result<Image, Error> = try { .Ok(resize(source, 32_000_000, 1)?) } catch { e => .Err(e) }
+    assert wide is .Err(.PixelLimit { .. })
+}

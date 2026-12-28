@@ -1,0 +1,100 @@
+namespace syntheraqr
+
+extern service TermShim {
+    fn columns() -> i32 = "term_columns"
+    fn rows() -> i32 = "term_rows"
+    fn stdout_is_tty() -> i32 = "term_stdout_is_tty"
+    fn stdin_is_tty() -> i32 = "term_stdin_is_tty"
+    fn kitty_probe() -> i32 = "term_kitty_probe"
+}
+
+pub fn term_columns() -> u32 needs { TermShim } {
+    let c: i32 = TermShim.columns()
+    if c <= 0 { 80u32 } else { c.to_u32() }
+}
+
+pub fn term_rows() -> u32 needs { TermShim } {
+    let r: i32 = TermShim.rows()
+    if r <= 0 { 24u32 } else { r.to_u32() }
+}
+
+pub fn term_stdout_is_tty() -> bool needs { TermShim } {
+    TermShim.stdout_is_tty() != 0
+}
+
+pub fn term_stdin_is_tty() -> bool needs { TermShim } {
+    TermShim.stdin_is_tty() != 0
+}
+
+pub fn term_supports_kitty(force_kitty: bool, force_block: bool) -> bool needs { std.sys.Env, TermShim } {
+    if force_block { return false }
+    if force_kitty { return true }
+    let has_kitty = std.sys.Env.var("KITTY_WINDOW_ID") is .Some(_)
+    if has_kitty { return true }
+    let has_wez = std.sys.Env.var("WEZTERM_PANE") is .Some(_)
+    if has_wez { return true }
+    let has_ghostty = std.sys.Env.var("GHOSTTY_RESOURCES_DIR") is .Some(_)
+    if has_ghostty { return true }
+    match std.sys.Env.var("TERM") {
+        .Some(t) => {
+            let tl = std.text.lower(t)
+            if tl.contains("kitty") { return true }
+        },
+        .None => {},
+    }
+    if !term_stdin_is_tty() || !term_stdout_is_tty() { return false }
+    TermShim.kitty_probe() != 0
+}
+
+pub fn term_transmit_kitty(png: [u8], img_size: u32) needs { std.sys.Stdio, std.sys.Env, TermShim } fails { std.sys.IoError } {
+    let cols: f64 = term_columns().to_f64()
+    let rows_t: f64 = term_rows().to_f64()
+    let cols_avail: f64 = if cols * 0.75 > 20.0 { cols * 0.75 } else { 20.0 }
+    let rows_avail: f64 = if rows_t * 0.75 > 10.0 { rows_t * 0.75 } else { 10.0 }
+    let by_rows: f64 = rows_avail * 2.0
+    let cells_f: f64 = if cols_avail < by_rows { cols_avail } else { by_rows }
+    let cells: u32 = cells_f.to_i64().to_u32()
+    if cells < 20u32 { cells = 20u32 }
+    if cells > 160u32 { cells = 160u32 }
+    let rows_cells: u32 = ((cells.to_f64() / 2.0) + 0.999).to_i64().to_u32()
+    let rows_cells2: u32 = if rows_cells < 1u32 { 1u32 } else { rows_cells }
+
+    let b64 = std.enc.base64_str(png, std.enc.Base64.Standard)
+    std.sys.Stdio.write_out("\n")?
+    let chunk: u64 = 4096u64
+    let total: u64 = b64.len()
+    let i: u64 = 0u64
+    let first: bool = true
+    loop {
+        if i >= total { break }
+        let end: u64 = {
+            let e: u64 = i + chunk
+            if e > total { total } else { e }
+        }
+        let last: bool = end >= total
+        let control: str = if first {
+            let c: str = "a=T,f=100,s="
+            std.text.push_u64(mut c, img_size.to_u64())
+            c.push(",v=")
+            std.text.push_u64(mut c, img_size.to_u64())
+            c.push(",c=")
+            std.text.push_u64(mut c, cells.to_u64())
+            c.push(",r=")
+            std.text.push_u64(mut c, rows_cells2.to_u64())
+            c.push(",q=2,m=")
+            c.push(if last { "0" } else { "1" })
+            c
+        } else {
+            if last { "m=0".clone() } else { "m=1".clone() }
+        }
+        let out: str = "\x1b_G"
+        out.push(control)
+        out.push(";")
+        out.push(b64[i..end])
+        out.push("\x1b\\")
+        std.sys.Stdio.write_out(out)?
+        i = end
+        first = false
+    }
+    std.sys.Stdio.write_out("\n")?
+}

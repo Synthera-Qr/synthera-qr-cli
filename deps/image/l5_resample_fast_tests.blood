@@ -1,0 +1,848 @@
+namespace image.tests
+
+priv const L5_FILTERS: [image.Filter; 8] = [
+    .Nearest, .Box, .Bilinear, .Hamming, .Bicubic, .Lanczos, .Mks2013, .Mks2021,
+]
+
+priv fn l5_radius(filter: image.Filter) -> f64 {
+    match filter {
+        .Nearest => 0.0,
+        .Box => 0.5,
+        .Bilinear | .Hamming => 1.0,
+        .Bicubic => 2.0,
+        .Lanczos => 3.0,
+        .Mks2013 => 2.5,
+        .Mks2021 => 4.5,
+    }
+}
+
+priv fn l5_sinc(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    let a = std.f64.PI * x
+    std.f64.sin(a) / a
+}
+
+priv fn l5_weight(filter: image.Filter, d: f64) -> f64 {
+    let x = if d < 0.0 { -d } else { d }
+    match filter {
+        .Nearest | .Box => if d > -0.5 && d <= 0.5 { 1.0 } else { 0.0 },
+        .Bilinear => if x < 1.0 { 1.0 - x } else { 0.0 },
+        .Hamming => {
+            if x == 0.0 { return 1.0 }
+            if x >= 1.0 { return 0.0 }
+            let a = std.f64.PI * x
+            std.f64.sin(a) / a * (0.54f32.to_f64() + 0.46f32.to_f64() * std.f64.cos(a))
+        },
+        .Bicubic => {
+            if x < 1.0 { ((1.5 * x - 2.5) * x) * x + 1.0 }
+            else if x < 2.0 { (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5 }
+            else { 0.0 }
+        },
+        .Lanczos => if x < 3.0 { l5_sinc(x) * l5_sinc(x / 3.0) } else { 0.0 },
+        .Mks2013 => {
+            if x < 0.5 { 17.0 / 16.0 - 7.0 / 4.0 * (x * x) }
+            else if x < 1.5 { (1.0 - x) * (7.0 / 4.0 - x) }
+            else if x < 2.5 { -0.125 * (x - 2.5) * (x - 2.5) }
+            else { 0.0 }
+        },
+        .Mks2021 => {
+            if x < 0.5 { 577.0 / 576.0 - 239.0 / 144.0 * (x * x) }
+            else if x < 1.5 { 35.0 / 36.0 * (x - 1.0) * (x - 239.0 / 140.0) }
+            else if x < 2.5 { 1.0 / 6.0 * (x - 2.0) * (65.0 / 24.0 - x) }
+            else if x < 3.5 { 1.0 / 36.0 * (x - 3.0) * (x - 3.75) }
+            else if x < 4.5 { -1.0 / 288.0 * ((x - 4.5) * (x - 4.5)) }
+            else { 0.0 }
+        },
+    }
+}
+
+priv struct RefPlan {
+    priv starts: Vec<u32>,
+    priv offsets: Vec<u32>,
+    priv counts: Vec<u32>,
+    priv weights: Vec<i32>,
+}
+
+priv fn ref_plan(src: u32, dst: u32, filter: image.Filter) -> RefPlan {
+    let scale = src.to_f32().to_f64() / dst.to_f64()
+    let stretch = std.f64.max(1.0, scale)
+    let inverse = 1.0 / stretch
+    let reach = l5_radius(filter) * stretch
+    let starts: Vec<u32> = Vec.with_capacity(dst.to_u64())
+    let offsets: Vec<u32> = Vec.with_capacity(dst.to_u64())
+    let counts: Vec<u32> = Vec.with_capacity(dst.to_u64())
+    let weights: Vec<i32> = []
+    for out in 0..dst {
+        let center = (out.to_f64() + 0.5) * scale
+        let first = std.f64.max(0.0, center - reach + 0.5).to_u32()
+        let end = std.f64.min(src.to_f64(), center + reach + 0.5).to_u32()
+        let raw: Vec<f64> = []
+        let total: f64 = 0.0
+        for i in first..end {
+            let v = l5_weight(filter, (i.to_f64() - center + 0.5) * inverse)
+            raw.push(v)
+            total += v
+        }
+        starts.push(first)
+        offsets.push(weights.len().to_u32())
+        counts.push(end - first)
+        for i in 0..raw.len() {
+            let q = if total == 0.0 { 0i32 } else { (raw[i] / total * 4194304.0).round().to_i32() }
+            weights.push(q)
+        }
+    }
+    RefPlan { starts, offsets, counts, weights }
+}
+
+priv fn ref_clamp_u8(v: i64) -> u8 {
+    if v < 0 { 0 } else if v > 255 { 255 } else { v.to_u8() }
+}
+
+priv fn ref_horiz(src: [u8], sw: u32, h: u32, dw: u32, filter: image.Filter) -> Vec<u8> {
+    let plan = ref_plan(sw, dw, filter)
+    let out: Vec<u8> = Vec.filled(dw.to_u64() * h.to_u64() * 4, 0)
+    for y in 0..h {
+        let s_row = y.to_u64() * sw.to_u64() * 4
+        let d_row = y.to_u64() * dw.to_u64() * 4
+        for x in 0..dw {
+            let xu = x.to_u64()
+            let st = plan.starts[xu].to_u64()
+            let off = plan.offsets[xu].to_u64()
+            let cnt = plan.counts[xu].to_u64()
+            let sr: i64 = 2097152
+            let sg: i64 = 2097152
+            let sb: i64 = 2097152
+            let sa: i64 = 2097152
+            for k in 0..cnt {
+                let w = plan.weights[off + k].to_i64()
+                let p = s_row + (st + k) * 4
+                sr += src[p].to_i64() * w
+                sg += src[p + 1].to_i64() * w
+                sb += src[p + 2].to_i64() * w
+                sa += src[p + 3].to_i64() * w
+            }
+            let dp = d_row + xu * 4
+            out[dp] = ref_clamp_u8(sr >> 22)
+            out[dp + 1] = ref_clamp_u8(sg >> 22)
+            out[dp + 2] = ref_clamp_u8(sb >> 22)
+            out[dp + 3] = ref_clamp_u8(sa >> 22)
+        }
+    }
+    out
+}
+
+priv fn ref_vert(src: [u8], w: u32, sh: u32, dh: u32, filter: image.Filter) -> Vec<u8> {
+    let plan = ref_plan(sh, dh, filter)
+    let stride = w.to_u64() * 4
+    let out: Vec<u8> = Vec.filled(dh.to_u64() * stride, 0)
+    for y in 0..dh {
+        let yu = y.to_u64()
+        let st = plan.starts[yu].to_u64()
+        let off = plan.offsets[yu].to_u64()
+        let cnt = plan.counts[yu].to_u64()
+        let d_row = yu * stride
+        for x in 0..w {
+            let xu = x.to_u64() * 4
+            let sr: i64 = 2097152
+            let sg: i64 = 2097152
+            let sb: i64 = 2097152
+            let sa: i64 = 2097152
+            for k in 0..cnt {
+                let wv = plan.weights[off + k].to_i64()
+                let p = (st + k) * stride + xu
+                sr += src[p].to_i64() * wv
+                sg += src[p + 1].to_i64() * wv
+                sb += src[p + 2].to_i64() * wv
+                sa += src[p + 3].to_i64() * wv
+            }
+            out[d_row + xu] = ref_clamp_u8(sr >> 22)
+            out[d_row + xu + 1] = ref_clamp_u8(sg >> 22)
+            out[d_row + xu + 2] = ref_clamp_u8(sb >> 22)
+            out[d_row + xu + 3] = ref_clamp_u8(sa >> 22)
+        }
+    }
+    out
+}
+
+/// Independent pure-scalar Pillow-13 Q22 reference implementation (no SIMD, no symmetry
+/// folding, no streaming ring, upfront full-image opacity check).
+priv fn ref_resample(source: view image.Image, w: u32, h: u32, filter: image.Filter) -> Vec<u8> {
+    if w == source.w && h == source.h { return source.pixels.clone() }
+    let src = source.pixels.view_of()
+    if filter == .Nearest {
+        let out: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 0)
+        let dx = source.w.to_f64() / w.to_f64()
+        let dy = source.h.to_f64() / h.to_f64()
+        let sy_f = dy * 0.5
+        for y in 0..h {
+            let sy = sy_f.to_u64()
+            let sx_f = dx * 0.5
+            for x in 0..w {
+                let sx = sx_f.to_u64()
+                let sp = (sy * source.w.to_u64() + sx) * 4
+                let dp = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+                out[dp] = src[sp]
+                out[dp + 1] = src[sp + 1]
+                out[dp + 2] = src[sp + 2]
+                out[dp + 3] = src[sp + 3]
+                sx_f += dx
+            }
+            sy_f += dy
+        }
+        return out
+    }
+    let opaque = true
+    let n = src.len()
+    let i: u64 = 3
+    while i < n {
+        if src[i] != 255 {
+            opaque = false
+            break
+        }
+        i += 4
+    }
+    let work: Vec<u8> = if opaque {
+        source.pixels.clone()
+    } else {
+        let pm: Vec<u8> = Vec.filled(n, 0)
+        let p: u64 = 0
+        while p < n {
+            let a = src[p + 3].to_u32()
+            pm[p] = ((src[p].to_u32() * a + 127) / 255).to_u8()
+            pm[p + 1] = ((src[p + 1].to_u32() * a + 127) / 255).to_u8()
+            pm[p + 2] = ((src[p + 2].to_u32() * a + 127) / 255).to_u8()
+            pm[p + 3] = a.to_u8()
+            p += 4
+        }
+        pm
+    }
+    let dy = source.h.to_i64() - h.to_i64()
+    let dx = source.w.to_i64() - w.to_i64()
+    let res: Vec<u8> = if w == source.w || (h != source.h && dy > 0 && dy > dx * 2) {
+        let rows = ref_vert(work.view_of(), source.w, source.h, h, filter)
+        if w == source.w { rows } else { ref_horiz(rows.view_of(), source.w, h, w, filter) }
+    } else {
+        let cols = ref_horiz(work.view_of(), source.w, source.h, w, filter)
+        if h == source.h { cols } else { ref_vert(cols.view_of(), w, source.h, h, filter) }
+    }
+    if !opaque {
+        let m = res.len()
+        let p: u64 = 0
+        while p < m {
+            let a = res[p + 3].to_u32()
+            if a != 0 && a != 255 {
+                let k = (255 * 65536 + a - 1) / a
+                for c in 0..3u64 {
+                    let v = (res[p + c].to_u32() * k) >> 16
+                    res[p + c] = if v > 255 { 255 } else { v.to_u8() }
+                }
+            }
+            p += 4
+        }
+    }
+    res
+}
+
+/// alpha_mode: 0=opaque, 1=mixed (0/1/128/255/varied), 2=checkerboard, 3=all-zero RGB nonzero
+priv fn l5_make_img(w: u32, h: u32, seed: u64, alpha_mode: u32) -> image.Image {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    for y in 0..h {
+        for x in 0..w {
+            let word: u64 = rng.next()
+            let r = (word & 255).to_u8()
+            let g = ((word >> 8) & 255).to_u8()
+            let b = ((word >> 16) & 255).to_u8()
+            let sel = (word >> 24) & 7
+            let a: u8 = if alpha_mode == 0 {
+                255
+            } else if alpha_mode == 2 {
+                if ((x + y) & 1) == 0 { 255 } else { 0 }
+            } else if alpha_mode == 3 {
+                0
+            } else if sel == 0 {
+                0
+            } else if sel == 1 {
+                1
+            } else if sel == 2 {
+                128
+            } else if sel == 3 {
+                255
+            } else {
+                ((word >> 32) & 255).to_u8()
+            }
+            pixels.push(r)
+            pixels.push(g)
+            pixels.push(b)
+            pixels.push(a)
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+priv fn assert_exact(src: view image.Image, w: u32, h: u32, filter: image.Filter) fails { image.Error } {
+    let got = image.resample(src, w, h, filter)?
+    let want = ref_resample(src, w, h, filter)
+    assert got.w == w && got.h == h
+    assert std.bytes.eq(got.pixels, want)
+}
+
+test "resample exact-2x edge widths match scalar reference across all 8 filters" {
+    let widths: [u32; 16] = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 30, 34, 40, 64]
+    for i in 0..16u64 {
+        let w = widths[i]
+        let h: u32 = if (i & 1) == 0 { 12 } else { 22 }
+        for am in [0u32, 1u32] {
+            let src = l5_make_img(w, h, 0x1111 + i * 97 + am.to_u64() * 7, am)
+            for fi in 0..8u64 {
+                assert_exact(src, w / 2, h / 2, L5_FILTERS[fi])?
+            }
+        }
+    }
+}
+
+test "resample exact-3x downscale and exact-2x upscale match scalar reference" {
+    let d3: [u32; 7] = [3, 6, 9, 15, 24, 30, 39]
+    for i in 0..7u64 {
+        let w = d3[i]
+        let src0 = l5_make_img(w, 18, 0x2222 + i * 53, 0)
+        let src1 = l5_make_img(w, 18, 0x2333 + i * 53, 1)
+        for fi in 0..8u64 {
+            assert_exact(src0, w / 3, 6, L5_FILTERS[fi])?
+            assert_exact(src1, w / 3, 6, L5_FILTERS[fi])?
+        }
+    }
+    let u2: [u32; 7] = [1, 2, 4, 7, 12, 16, 23]
+    for i in 0..7u64 {
+        let w = u2[i]
+        let src0 = l5_make_img(w, 11, 0x3333 + i * 71, 0)
+        let src1 = l5_make_img(w, 11, 0x3444 + i * 71, 1)
+        for fi in 0..8u64 {
+            assert_exact(src0, w * 2, 22, L5_FILTERS[fi])?
+            assert_exact(src1, w * 2, 22, L5_FILTERS[fi])?
+        }
+    }
+}
+
+test "resample strip-crossing widths >= 265 match scalar reference" {
+    let cases: [(u32, u32, u32, u32); 8] = [
+        (265, 6, 133, 3),
+        (266, 6, 133, 3),
+        (267, 8, 134, 4),
+        (530, 6, 265, 3),
+        (532, 6, 266, 3),
+        (265, 6, 530, 12),
+        (266, 6, 532, 12),
+        (798, 6, 266, 2),
+    ]
+    for i in 0..8u64 {
+        let c = cases[i]
+        let src0 = l5_make_img(c.0, c.1, 0x4444 + i * 131, 0)
+        let src1 = l5_make_img(c.0, c.1, 0x4555 + i * 131, 1)
+        for fi in 0..8u64 {
+            assert_exact(src0, c.2, c.3, L5_FILTERS[fi])?
+            assert_exact(src1, c.2, c.3, L5_FILTERS[fi])?
+        }
+    }
+}
+
+test "resample H-only and V-before-H streaming paths match scalar reference" {
+    let cases: [(u32, u32, u32, u32); 10] = [
+        (64, 9, 32, 9),
+        (30, 7, 10, 7),
+        (20, 7, 40, 7),
+        (53, 9, 29, 9),
+        (18, 64, 18, 32),
+        (18, 30, 18, 10),
+        (18, 16, 18, 32),
+        (40, 64, 36, 16),
+        (36, 72, 32, 24),
+        (266, 5, 133, 5),
+    ]
+    for i in 0..10u64 {
+        let c = cases[i]
+        for am in [0u32, 1u32, 2u32] {
+            let src = l5_make_img(c.0, c.1, 0x5555 + i * 41 + am.to_u64() * 19, am)
+            for fi in 0..8u64 {
+                assert_exact(src, c.2, c.3, L5_FILTERS[fi])?
+            }
+        }
+    }
+}
+
+test "resample speculative opaque fallback catches single translucent pixel" {
+    let shapes: [(u32, u32, u32, u32); 5] = [
+        (64, 30, 32, 15),
+        (48, 24, 16, 8),
+        (20, 12, 40, 24),
+        (32, 60, 28, 12),
+        (64, 6, 32, 6),
+    ]
+    let alphas: [u8; 5] = [0, 1, 128, 252, 254]
+    let filters: [image.Filter; 6] = [.Box, .Bilinear, .Bicubic, .Lanczos, .Mks2013, .Mks2021]
+    for si in 0..5u64 {
+        let sh = shapes[si]
+        let sw = sh.0
+        let s_h = sh.1
+        let dw = sh.2
+        let dh = sh.3
+        let base = l5_make_img(sw, s_h, 0x6666 + si * 211, 0)
+        let spots: [(u32, u32); 12] = [
+            (0, 0),
+            (sw - 1, 0),
+            (0, s_h - 1),
+            (sw - 1, s_h - 1),
+            (1, 0),
+            (7, s_h / 2),
+            (8, s_h / 2),
+            (9, s_h / 2),
+            (10, s_h / 2),
+            (11, s_h / 2),
+            (sw / 2, s_h - 1),
+            (sw - 2, s_h / 3),
+        ]
+        for pi in 0..12u64 {
+            let sp = spots[pi]
+            if sp.0 >= sw || sp.1 >= s_h { continue }
+            let pix = base.pixels.clone()
+            let idx = (sp.1.to_u64() * sw.to_u64() + sp.0.to_u64()) * 4 + 3
+            pix[idx] = alphas[(pi + si) % 5]
+            let img = image.Image { w: sw, h: s_h, pixels: move pix }
+            for fi in 0..6u64 {
+                assert_exact(img, dw, dh, filters[fi])?
+            }
+        }
+    }
+    // Single translucent pixel on the final row of an 8x30 -> 4x2 Box downscale.
+    let tall = l5_make_img(8, 30, 0x6789, 0)
+    let tpix = tall.pixels.clone()
+    tpix[(29 * 8 + 3) * 4 + 3] = 64
+    let timg = image.Image { w: 8, h: 30, pixels: move tpix }
+    assert_exact(timg, 4, 2, .Box)?
+    // Plan byte cap includes vertical live_start (4B/dst) and raw_f+raw_q (12B/max_raw).
+    let one = image.Image { w: 1, h: 1, pixels: [255, 255, 255, 255] }
+    assert (try image.resample(one, 1, 3_355_443, .Box)) is .Err(.PixelLimit { w: 1, h: 3_355_443 })
+    assert (try image.resample(one, 1, 4_194_304, .Box)) is .Err(.PixelLimit { w: 1, h: 4_194_304 })
+    let strip = image.Image { w: 4_194_304, h: 1, pixels: Vec.filled(4_194_304 * 4, 255) }
+    assert (try image.resample(strip, 1, 1, .Box)) is .Err(.PixelLimit { w: 1, h: 1 })
+}
+
+test "resample tiny, identity, and extreme shapes match scalar reference" {
+    let tiny: [(u32, u32, u32, u32); 6] = [
+        (1, 1, 1, 1),
+        (2, 2, 1, 1),
+        (2, 2, 4, 4),
+        (3, 5, 2, 3),
+        (3, 5, 7, 11),
+        (5, 3, 5, 3),
+    ]
+    for i in 0..6u64 {
+        let c = tiny[i]
+        for am in [0u32, 1u32, 3u32] {
+            let src = l5_make_img(c.0, c.1, 0x7777 + i * 31 + am.to_u64(), am)
+            for fi in 0..8u64 {
+                assert_exact(src, c.2, c.3, L5_FILTERS[fi])?
+            }
+        }
+    }
+    // 1x1 -> 100x100 across all 8 filters (opaque, translucent, alpha-zero RGB preserved).
+    for am in [0u32, 1u32, 3u32] {
+        let one = l5_make_img(1, 1, 0x789a + am.to_u64(), am)
+        for fi in 0..8u64 {
+            assert_exact(one, 100, 100, L5_FILTERS[fi])?
+        }
+    }
+    // 1000x1000 -> 1x1 (exact single-pixel check on core filters).
+    let big = l5_make_img(1000, 1000, 0x7abc, 0)
+    assert_exact(big, 1, 1, .Nearest)?
+    assert_exact(big, 1, 1, .Box)?
+    assert_exact(big, 1, 1, .Bilinear)?
+    assert_exact(big, 1, 1, .Lanczos)?
+    // Checkerboard alpha + alpha=0 RGB preservation on Nearest.
+    let z = l5_make_img(16, 12, 0x7def, 3)
+    assert_exact(z, 8, 6, .Nearest)?
+    assert_exact(z, 32, 24, .Nearest)?
+    assert_exact(z, 11, 9, .Nearest)?
+}
+
+test "resample horizontal and vertical step ringing clamps identically" {
+    let w: u32 = 48
+    let h: u32 = 48
+    let pix_op: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    let pix_tr: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let hi = (x >= 24 && x < 36) || (y >= 24 && y < 36)
+            let v: u8 = if hi { 255 } else { 0 }
+            let a: u8 = if hi { 255 } else { 1 }
+            pix_op.push(v); pix_op.push(255 - v); pix_op.push(v); pix_op.push(255)
+            pix_tr.push(255); pix_tr.push(v); pix_tr.push(0); pix_tr.push(a)
+        }
+    }
+    let im_op = image.Image { w, h, pixels: move pix_op }
+    let im_tr = image.Image { w, h, pixels: move pix_tr }
+    let ringing: [image.Filter; 4] = [.Bicubic, .Lanczos, .Mks2013, .Mks2021]
+    for fi in 0..4u64 {
+        let f = ringing[fi]
+        assert_exact(im_op, 24, 24, f)?
+        assert_exact(im_tr, 24, 24, f)?
+        assert_exact(im_op, 16, 16, f)?
+        assert_exact(im_tr, 16, 16, f)?
+        assert_exact(im_op, 96, 96, f)?
+        assert_exact(im_tr, 96, 96, f)?
+        assert_exact(im_op, 31, 19, f)?
+        assert_exact(im_tr, 31, 19, f)?
+    }
+}
+
+test "resample 128 randomized shapes and filters match scalar reference" {
+    let proof: verify.Proof<()> = verify.check(
+        name: "image_resample_random_shapes_and_filters",
+        seed: 0x9e37_79b9_7f4a_1505u64,
+        trials: 128u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let sw: u32 = t.uint_span(1u64, 64u64).to_u32()
+        let sh: u32 = t.uint_span(1u64, 64u64).to_u32()
+        let dw: u32 = t.uint_span(1u64, 64u64).to_u32()
+        let dh: u32 = t.uint_span(1u64, 64u64).to_u32()
+        let filter: image.Filter = L5_FILTERS[t.pick(8u64)]
+        let am: u32 = t.pick(4u64).to_u32()
+        let img_seed: u64 = t.uint_span(0u64, std.u64.MAX)
+        let src: image.Image = l5_make_img(sw, sh, img_seed, am)
+        let res: Result<image.Image, image.Error> = try {
+            .Ok(image.resample(src, dw, dh, filter)?)
+        } catch { err => .Err(err) }
+        match res {
+            .Ok(got) => {
+                let want: Vec<u8> = ref_resample(src, dw, dh, filter)
+                if got.w == dw && got.h == dh && std.bytes.eq(got.pixels, want) {
+                    true
+                } else {
+                    t.show("sw", sw)
+                    t.show("sh", sh)
+                    t.show("dw", dw)
+                    t.show("dh", dh)
+                    t.show("filter", filter)
+                    t.show("alpha_mode", am)
+                    t.show("img_seed", img_seed)
+                    t.show("got_w", got.w)
+                    t.show("got_h", got.h)
+                    t.show("got_len", got.pixels.len())
+                    t.show("want_len", want.len())
+                    false
+                }
+            },
+            .Err(err) => {
+                t.show("sw", sw)
+                t.show("sh", sh)
+                t.show("dw", dw)
+                t.show("dh", dh)
+                t.show("filter", filter)
+                t.show("alpha_mode", am)
+                t.show("img_seed", img_seed)
+                t.show("error", err)
+                false
+            },
+        }
+    }
+    proof.assert_ok()
+}
+
+test "resample V-only upscale with zero-trimmed leading taps and single translucent row" {
+    // Exact minimal counterexamples where plan_axis leading-zero trimming produces
+    // non-monotonic windows[y].start across the opaque->translucent transition.
+    let exact_cases: [(image.Filter, u32, u32, u32); 5] = [
+        (.Mks2013, 6, 10, 3),
+        (.Mks2013, 9, 15, 3),
+        (.Mks2021, 6, 10, 5),
+        (.Mks2021, 20, 28, 6),
+        (.Mks2021, 14, 18, 7),
+    ]
+    for ci in 0..5u64 {
+        let c = exact_cases[ci]
+        let filter = c.0; let sh = c.1; let dh = c.2; let trans = c.3
+        for w in [1u32, 4u32, 17u32] {
+            let pix: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * sh.to_u64() * 4)
+            for y in 0..sh {
+                for _ in 0..w {
+                    if y == 0 {
+                        pix.push(255); pix.push(255); pix.push(255); pix.push(255)
+                    } else if y == trans {
+                        pix.push(0); pix.push(0); pix.push(0); pix.push(128)
+                    } else {
+                        pix.push(100); pix.push(100); pix.push(100); pix.push(255)
+                    }
+                }
+            }
+            let src = image.Image { w, h: sh, pixels: move pix }
+            assert_exact(src, w, dh, filter)?
+        }
+    }
+    // Sweep V-only upscales and H->V upscales across all 7 non-nearest filters and every
+    // single translucent row index (including wrapped power-of-2 ring buffers).
+    let sweep: [(u32, u32, u32, u32); 8] = [
+        (1, 6, 1, 10),
+        (1, 9, 1, 15),
+        (1, 12, 1, 20),
+        (1, 14, 1, 18),
+        (1, 20, 1, 28),
+        (3, 8, 5, 14),
+        (8, 9, 8, 15),
+        (12, 10, 6, 18),
+    ]
+    for si in 0..8u64 {
+        let s = sweep[si]
+        let sw = s.0; let sh = s.1; let dw = s.2; let dh = s.3
+        let base = l5_make_img(sw, sh, 0x8888 + si * 101, 0)
+        for trans in 0..sh {
+            let pix = base.pixels.clone()
+            let idx = (trans.to_u64() * sw.to_u64() + (sw - 1).to_u64()) * 4 + 3
+            pix[idx] = if (trans & 1) == 0 { 128 } else { 0 }
+            let img = image.Image { w: sw, h: sh, pixels: move pix }
+            for fi in 1..8u64 {
+                assert_exact(img, dw, dh, L5_FILTERS[fi])?
+            }
+        }
+    }
+}
+
+test "resample wide short translucent and MKS exact-ratio pair_weights match scalar reference" {
+    let cases: [(u32, u32, u32, u32); 6] = [
+        (260, 1, 100, 1),
+        (260, 2, 100, 1),
+        (260, 1, 130, 1),
+        (48, 2, 16, 1),
+        (48, 6, 16, 2),
+        (24, 6, 48, 12),
+    ]
+    for ci in 0..6u64 {
+        let c = cases[ci]
+        let src = l5_make_img(c.0, c.1, 0x9999 + ci * 73, 1)
+        assert_exact(src, c.2, c.3, .Mks2013)?
+        assert_exact(src, c.2, c.3, .Mks2021)?
+        assert_exact(src, c.2, c.3, .Lanczos)?
+    }
+}
+
+priv fn l5_checker_img(w: u32, h: u32, mixed: bool) -> image.Image {
+    let px: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let v = if ((x + y) & 1) == 0 { 0u8 } else { 255u8 }
+            let a = if !mixed {
+                255u8
+            } else if ((x ^ y) & 3) == 0 {
+                0u8
+            } else if ((x ^ y) & 3) == 1 {
+                1u8
+            } else if ((x ^ y) & 3) == 2 {
+                128u8
+            } else {
+                255u8
+            }
+            px.push(v); px.push(255u8 - v); px.push(v); px.push(a)
+        }
+    }
+    image.Image { w, h, pixels: move px }
+}
+
+test "resample edge widths heights and checkerboard match scalar reference for all filters" {
+    let pairs: [(u32, u32, u32, u32); 16] = [
+        (1, 1, 1, 1),
+        (1, 17, 1, 9),
+        (17, 1, 9, 1),
+        (2, 2, 1, 1),
+        (3, 5, 1, 3),
+        (7, 8, 5, 3),
+        (8, 9, 16, 17),
+        (9, 7, 3, 2),
+        (15, 16, 7, 8),
+        (16, 17, 8, 9),
+        (17, 15, 33, 31),
+        (31, 32, 15, 16),
+        (32, 33, 16, 17),
+        (33, 31, 17, 15),
+        (16, 16, 32, 32),
+        (33, 33, 11, 11),
+    ]
+    for i in 0..16u64 {
+        let p = pairs[i]
+        let opq = l5_make_img(p.0, p.1, 0x1100 + i * 37, 0)
+        let mix = l5_make_img(p.0, p.1, 0x2200 + i * 53, 1)
+        let cko = l5_checker_img(p.0, p.1, false)
+        let cka = l5_checker_img(p.0, p.1, true)
+        for fi in 0..8u64 {
+            let f = L5_FILTERS[fi]
+            assert_exact(opq, p.2, p.3, f)?
+            assert_exact(mix, p.2, p.3, f)?
+            assert_exact(cko, p.2, p.3, f)?
+            assert_exact(cka, p.2, p.3, f)?
+        }
+    }
+}
+
+test "resample alpha premultiply nonzero RGB late pixel dyadic ratios and strips" {
+    let ratios: [(u32, u32, u32, u32); 11] = [
+        (64, 24, 32, 12),
+        (48, 24, 16, 8),
+        (16, 12, 32, 24),
+        (60, 20, 16, 16),
+        (48, 16, 32, 16),
+        (96, 20, 64, 16),
+        (120, 16, 64, 8),
+        (100, 20, 32, 16),
+        (200, 18, 75, 7),
+        (200, 18, 100, 9),
+        (160, 14, 320, 28),
+    ]
+    for i in 0..11u64 {
+        let r = ratios[i]
+        let zpx: Vec<u8> = Vec.with_capacity_u8(r.0.to_u64() * r.1.to_u64() * 4)
+        for _ in 0..r.0 * r.1 {
+            zpx.push(255u8); zpx.push(128u8); zpx.push(64u8); zpx.push(0u8)
+        }
+        let zsrc = image.Image { w: r.0, h: r.1, pixels: move zpx }
+        let lsrc_o = l5_make_img(r.0, r.1, 0x4400 + i * 29, 0)
+        let lpx = lsrc_o.pixels.clone()
+        let last = (r.0.to_u64() * r.1.to_u64() - 1) * 4 + 3
+        lpx[last] = 128u8
+        let lsrc = image.Image { w: r.0, h: r.1, pixels: move lpx }
+        let msrc = l5_make_img(r.0, r.1, 0x5500 + i * 41, 1)
+        for fi in 0..8u64 {
+            let f = L5_FILTERS[fi]
+            assert_exact(zsrc, r.2, r.3, f)?
+            assert_exact(lsrc, r.2, r.3, f)?
+            assert_exact(msrc, r.2, r.3, f)?
+        }
+    }
+    // Exhaustive alpha 0..=255 gradient row covering premul_row and 8-pixel f32x8 unpremultiply.
+    let gpx: Vec<u8> = Vec.with_capacity_u8(256u64 * 4u64 * 4)
+    for y in 0..4u32 {
+        for x in 0..256u32 {
+            gpx.push(((x * 5 + y * 29) & 255).to_u8())
+            gpx.push(((255 - x + y * 13) & 255).to_u8())
+            gpx.push(((x * 11 + y * 7) & 255).to_u8())
+            gpx.push(x.to_u8())
+        }
+    }
+    let gsrc = image.Image { w: 256, h: 4, pixels: move gpx }
+    for fi in 0..8u64 {
+        let f = L5_FILTERS[fi]
+        assert_exact(gsrc, 128, 4, f)?
+        assert_exact(gsrc, 170, 4, f)?
+        assert_exact(gsrc, 512, 4, f)?
+    }
+}
+
+test "horiz_8rows_pairs, vert_gen_acc6, and vert_gen_acc4 guards and positive controls" {
+    let sent: u8 = 0x7eu8
+    let src = Vec.filled(8 * 32, 0u8)
+    for r in 0..8u64 {
+        for x in 0..8u64 {
+            src[r * 32 + x * 4] = ((r + 1) * 10 + x).to_u8()
+            src[r * 32 + x * 4 + 1] = 50u8
+            src[r * 32 + x * 4 + 2] = 100u8
+            src[r * 32 + x * 4 + 3] = 255u8
+        }
+    }
+    let w_empty: [image.Window; 0] = []
+    let w1 = [image.Window { start: 0, offset: 0, count: 1 }]
+    let wts = [1i32 << 22]
+    let pw = Vec.filled(16, 0i32)
+    let po = [0u32]
+    let dst = Vec.filled(48, sent)
+    let doffs: [u64; 8] = [0, 4, 8, 12, 16, 20, 24, 28]
+    image.horiz_8rows_pairs(src.view_of(), 0, 32, 32, w_empty, wts, pw.view_of(), po, mut dst, doffs)
+    image.horiz_8rows_pairs(src.view_of(), 0, 32, 0, w1, wts, pw.view_of(), po, mut dst, doffs)
+    image.horiz_8rows_pairs(src.view_of(), 0, 32, 32, w1, wts, pw.view_of(), po, mut dst[0..31], doffs)
+    image.horiz_8rows_pairs(src.view_of(), 1, 32, 32, w1, wts, pw.view_of(), po, mut dst, doffs)
+    for i in 0..48u64 { assert dst[i] == sent }
+    // Scalar 1-tap positive control.
+    image.horiz_8rows_pairs(src.view_of(), 0, 32, 32, w1, wts, pw.view_of(), po, mut dst, doffs)
+    for r in 0..8u64 {
+        assert dst[r * 4] == ((r + 1) * 10).to_u8() && dst[r * 4 + 3] == 255u8
+    }
+    assert dst[32] == sent
+
+    // Paired count >= 2 positive control (count=5, np=3: 2x-unrolled pair loop + odd-pair tail, non-opaque alpha).
+    let src_p = Vec.filled(8 * 32, 0u8)
+    for r in 0..8u64 {
+        for x in 0..8u64 {
+            let p = r * 32 + x * 4
+            src_p[p] = ((r + 1) * 12 + x * 4).to_u8()
+            src_p[p + 1] = (40 + x * 8).to_u8()
+            src_p[p + 2] = 100u8
+            src_p[p + 3] = (120 + x * 4).to_u8()
+        }
+    }
+    let w5 = [image.Window { start: 0, offset: 0, count: 5 }]
+    let q20: i32 = 1 << 20
+    let q19: i32 = 1 << 19
+    let wts5: [i32; 5] = [q20, q20, q20, q19, q19]
+    let pw5: Vec<i32> = Vec.with_capacity(24)
+    for wv in [q20, q20, q20, q19, q19, 0i32] {
+        for _ in 0..4u32 { pw5.push(wv) }
+    }
+    let dst_p = Vec.filled(48, sent)
+    image.horiz_8rows_pairs(src_p.view_of(), 0, 32, 32, w5, wts5, pw5.view_of(), po, mut dst_p, doffs)
+    for r in 0..8u64 {
+        for c in 0..4u64 {
+            let acc_c: i32 = 1 << 21
+            for t in 0..5u64 {
+                acc_c += src_p[r * 32 + t * 4 + c].to_i32() * wts5[t]
+            }
+            assert dst_p[r * 4 + c] == (acc_c >> 22).to_u8()
+        }
+    }
+    assert dst_p[32] == sent
+
+    // vert_gen_acc6 and vert_gen_acc4 guards + positive controls.
+    let rows = Vec.filled(6 * 16, 0u8)
+    for r in 0..6u64 {
+        for c in 0..16u64 { rows[r * 16 + c] = (r + 1).to_u8() }
+    }
+    let acc = Vec.filled(32, -33i32)
+    let rv = rows.view_of()
+    image.vert_gen_acc6(rv[0..16], rv[16..32], rv[32..48], rv[48..64], rv[64..80], rv[80..96], 1, 2, 3, 4, 5, 6, 0, true, mut acc)
+    image.vert_gen_acc6(rv[0..16], rv[16..32], rv[32..48], rv[48..64], rv[64..80], rv[80..95], 1, 2, 3, 4, 5, 6, 1, true, mut acc)
+    image.vert_gen_acc6(rv[0..16], rv[16..32], rv[32..48], rv[48..64], rv[64..80], rv[80..96], 1, 2, 3, 4, 5, 6, 1, true, mut acc[0..15])
+    image.vert_gen_acc4(rv[0..16], rv[16..32], rv[32..48], rv[48..64], 1, 2, 3, 4, 0, true, mut acc)
+    image.vert_gen_acc4(rv[0..16], rv[16..32], rv[32..48], rv[48..63], 1, 2, 3, 4, 1, true, mut acc)
+    image.vert_gen_acc4(rv[0..16], rv[16..32], rv[32..48], rv[48..64], 1, 2, 3, 4, 1, true, mut acc[0..15])
+    for i in 0..32u64 { assert acc[i] == -33i32 }
+    let bias: i32 = 1 << 21
+    // 1*1 + 2*2 + 3*3 + 4*4 + 5*5 + 6*6 = 91
+    image.vert_gen_acc6(rv[0..16], rv[16..32], rv[32..48], rv[48..64], rv[64..80], rv[80..96], 1, 2, 3, 4, 5, 6, 1, true, mut acc)
+    assert acc[0] == bias + 91i32 && acc[15] == bias + 91i32 && acc[16] == -33i32
+    // + (1*1 + 2*2 + 3*3 + 4*4) = +30 -> 121
+    image.vert_gen_acc4(rv[0..16], rv[16..32], rv[32..48], rv[48..64], 1, 2, 3, 4, 1, false, mut acc)
+    assert acc[0] == bias + 121i32 && acc[16] == -33i32
+    image.vert_gen_acc4(rv[0..16], rv[16..32], rv[32..48], rv[48..64], 1, 2, 3, 4, 1, true, mut acc)
+    assert acc[0] == bias + 30i32
+}
+
+test "resample non-dyadic P<=32 phase dedup and 8-row streaming parity" {
+    let dims: [(u32, u32, u32, u32); 10] = [
+        (120, 40, 40, 20),
+        (120, 36, 90, 24),
+        (128, 40, 80, 25),
+        (140, 32, 98, 22),
+        (96, 36, 40, 15),
+        (72, 32, 45, 20),
+        (64, 32, 36, 18),
+        (120, 32, 52, 16),
+        (128, 32, 68, 17),
+        (132, 32, 62, 16),
+    ]
+    for i in 0..10u64 {
+        let d = dims[i]
+        let opq = l5_make_img(d.0, d.1, 0x7100 + i * 17, 0)
+        let mix = l5_make_img(d.0, d.1, 0x8200 + i * 23, 1)
+        for fi in 0..8u64 {
+            let f = L5_FILTERS[fi]
+            assert_exact(opq, d.2, d.3, f)?
+            assert_exact(mix, d.2, d.3, f)?
+        }
+    }
+}

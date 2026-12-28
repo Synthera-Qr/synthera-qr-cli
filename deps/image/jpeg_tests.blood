@@ -1,0 +1,686 @@
+namespace image.jpeg.tests
+
+test "h2v2 upsampling uses libjpeg rounding" {
+    let plane: Vec<u8> = Vec.filled<u8>(16, 0)
+    plane[0] = 127
+    plane[1] = 125
+    let comp = image.jpeg.Component { id: 1, h: 1, v: 1, tq: 0, actual_x: 2, actual_y: 1, alloc_x: 2, alloc_y: 1, quant: [0; 64], quant_latched: false, coeffs: [], plane: move plane }
+    let meta = image.jpeg.Metadata { w: 32, h: 2, max_h: 2, max_v: 2, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 0, progressive: false }
+    assert image.jpeg.sample_component(comp, meta, 0, 0, 8)? == 127
+    assert image.jpeg.sample_component(comp, meta, 1, 0, 8)? == 126
+}
+
+test "fractional sampling is unsupported" {
+    let plane: Vec<u8> = [127]
+    let comp = image.jpeg.Component { id: 1, h: 2, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: false, coeffs: [], plane: move plane }
+    let meta = image.jpeg.Metadata { w: 24, h: 8, max_h: 3, max_v: 1, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 0, progressive: false }
+    let result: Result<u8, image.Error> = try { .Ok(image.jpeg.sample_component(comp, meta, 0, 0, 8)?) } catch { err => .Err(err) }
+    match result {
+        .Err(.Unsupported) => assert true,
+        _ => assert false,
+    }
+}
+
+test "scaled render preserves a DC component" {
+    let coeffs: Vec<i16> = Vec.with_capacity(64)
+    for _ in 0..64 { coeffs.push(0) }
+    coeffs[0] = -69
+    let components: Vec<image.jpeg.Component> = [image.jpeg.Component {
+        id: 1, h: 2, v: 2, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1,
+        quant: [6; 64], quant_latched: true, coeffs: move coeffs, plane: [],
+    }]
+    let meta = image.jpeg.Metadata { w: 8, h: 8, max_h: 2, max_v: 2, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 0, progressive: false }
+    let rendered = image.jpeg.render(mut components, meta, image.JpegOptions { scale: 1 })?
+    assert rendered.pixels[0] == 76 && rendered.pixels[1] == 76 && rendered.pixels[2] == 76
+}
+
+pub fn with_uncovered_components(bytes: [u8]) -> Vec<u8> {
+    let sof: u64 = 2
+    while sof + 1 < bytes.len && (bytes[sof] != 0xff || bytes[sof + 1] != 0xc0) { sof += 1 }
+    let payload = sof + 4
+    let insert = payload + 6 + bytes[payload + 5].to_u64() * 3
+    let out: Vec<u8> = Vec.with_capacity_u8(bytes.len + 6)
+    for i in 0..insert { out.push(bytes[i]) }
+    for byte in [2u8, 0x11, 1, 3, 0x11, 2] { out.push(byte) }
+    for i in insert..bytes.len { out.push(bytes[i]) }
+    let length = ((bytes[sof + 2].to_u32() << 8) | bytes[sof + 3].to_u32()) + 6
+    out[sof + 2] = (length >> 8).to_u8()
+    out[sof + 3] = length.to_u8()
+    out[payload + 5] = 3
+    out
+}
+
+test "uncovered components must have quantization tables" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/gray.jpg")?
+        let result: Result<image.Image, image.Error> = try { .Ok(image.decode(with_uncovered_components(bytes), image.Caps.default())?) } catch { err => .Err(err) }
+        match result {
+            .Err(.Malformed) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "JPEG decode counts markers on both sides of the inspected frame header" {
+    provide { std.sys.SystemFs } {
+        // APP0, DQT, SOF, two DHTs and SOS. EOI does not consume a slot.
+        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/tiny.jpg")?
+        let caps = image.Caps { max_chunks: 5 }
+        assert image.inspect(bytes, caps)?.w == 8
+        assert (try image.decode(bytes, caps)) is .Err(.Malformed)
+        assert image.jpeg_decode(bytes, image.Caps { max_chunks: 6 }, 8)?.w == 8
+    }
+}
+
+test "zero quantization values match libjpeg" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/tiny.jpg")?
+        for i in 24..88 { bytes[i] = 0 }
+        let decoded = image.decode(bytes, image.Caps.default())?
+        for i in 0..decoded.pixels.len() {
+            assert decoded.pixels[i] == (if i % 4 == 3 { 255 } else { 128 })
+        }
+    }
+}
+
+test "invalid entropy codes use the libjpeg zero symbol" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/gray.jpg")?
+        // Single-byte flip (0x20 -> 0xfe) triggers left_long_code recover_invalid and finishes decode.
+        bytes[416] = 0xfe
+        let decoded = image.decode(bytes, image.Caps.default())?
+        assert decoded.pixels.len() == 227 * 149 * 4
+        assert std.enc.hex_str(std.crypto.sha256(decoded.pixels.view_of())) == "44035cec13eb0ad030672ef209968339228c83ae42f6fe23957286d8e765359f"
+    }
+}
+
+test "baseline JPEG uses default Huffman tables when DHT is absent" {
+    provide { std.sys.SystemFs } {
+        let encoded = std.sys.Fs.read("pkg/image/fixtures/jpeg/no-dht.jpg")?
+        let expected = std.sys.Fs.read("pkg/image/fixtures/jpeg/baseline.jpg")?
+        let actual_image = image.decode(encoded, image.Caps.default())?
+        let expected_image = image.decode(expected, image.Caps.default())?
+        assert actual_image.pixels.len() == expected_image.pixels.len()
+        for i in 0..actual_image.pixels.len() { assert actual_image.pixels[i] == expected_image.pixels[i] }
+    }
+}
+
+test "JPEG encode scales quality tables like libjpeg" {
+    assert image.jpeg.scaled_quant(image.jpeg.LUMA_QUANT, 80)[0] == 6
+    assert image.jpeg.scaled_quant(image.jpeg.LUMA_QUANT, 40)[0] == 20
+    assert image.jpeg.scaled_quant(image.jpeg.CHROMA_QUANT, 80)[0] == 7
+}
+
+test "scaled_quant clamps quality to 1 through 100" {
+    assert image.jpeg.scaled_quant(image.jpeg.LUMA_QUANT, 0u32) == image.jpeg.scaled_quant(image.jpeg.LUMA_QUANT, 1u32)
+    assert image.jpeg.scaled_quant([1u16; 64], 0u32)[0] == 50u16
+    assert image.jpeg.scaled_quant(image.jpeg.LUMA_QUANT, 101u32) == image.jpeg.scaled_quant(image.jpeg.LUMA_QUANT, 100u32)
+    assert image.jpeg.scaled_quant(image.jpeg.LUMA_QUANT, std.u32.MAX) == image.jpeg.scaled_quant(image.jpeg.LUMA_QUANT, 100u32)
+    assert image.jpeg.scaled_quant(image.jpeg.CHROMA_QUANT, 0u32) == image.jpeg.scaled_quant(image.jpeg.CHROMA_QUANT, 1u32)
+    assert image.jpeg.scaled_quant(image.jpeg.LUMA_QUANT, 50u32)[0] == 16
+    assert image.jpeg.scaled_quant(image.jpeg.LUMA_QUANT, 100u32)[0] == 1
+}
+
+test "JPEG encode rejects invalid input" {
+    let pixels: Vec<u8> = [0, 0, 0, 255]
+    let source = image.Image { w: 1, h: 1, pixels: move pixels }
+    let bad_quality: Result<Vec<u8>, image.Error> = try { .Ok(image.jpeg_encode(source, 0)?) } catch { err => .Err(err) }
+    match bad_quality {
+        .Err(.Unsupported) => assert true,
+        _ => assert false,
+    }
+    let short: Result<Vec<u8>, image.Error> = try { .Ok(image.jpeg_encode(image.Image { w: 2, h: 2, pixels: [] }, 80)?) } catch { err => .Err(err) }
+    match short {
+        .Err(.Malformed) => assert true,
+        _ => assert false,
+    }
+    let high_quality: Result<Vec<u8>, image.Error> = try { .Ok(image.jpeg_encode(source, 101)?) } catch { err => .Err(err) }
+    match high_quality {
+        .Err(.Unsupported) => assert true,
+        _ => assert false,
+    }
+    for dimensions in [(0u32, 1u32), (1u32, 0u32), (65536u32, 1u32), (1u32, 65536u32)] {
+        let invalid: Result<Vec<u8>, image.Error> = try { .Ok(image.jpeg_encode(image.Image { w: dimensions.0, h: dimensions.1, pixels: [] }, 80)?) } catch { err => .Err(err) }
+        match invalid {
+            .Err(.Unsupported) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "JPEG encode roundtrips RGBA input" {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(16)
+    for byte in [0u8, 255, 0, 0, 17, 246, 4, 128, 3, 0, 11, 255, 20, 241, 15, 64] { pixels.push(byte) }
+    let encoded = image.jpeg_encode(image.Image { w: 2, h: 2, pixels: move pixels }, 80)?
+    assert encoded[0] == 0xff && encoded[1] == 0xd8 && encoded[encoded.len() - 2] == 0xff && encoded[encoded.len() - 1] == 0xd9
+    let sof: u64 = 0
+    for i in 2..encoded.len() - 1 {
+        if encoded[i] == 0xff && encoded[i + 1] == 0xc0 { sof = i }
+    }
+    assert sof > 0 && encoded[sof + 11] == 0x11 && encoded[sof + 14] == 0x11 && encoded[sof + 17] == 0x11
+    let decoded = image.jpeg_decode(encoded, image.Caps.default(), 8)?
+    assert decoded.w == 2 && decoded.h == 2 && decoded.pixels.len() == 16
+    let expected = [53u8, 210, 59, 255, 0, 255, 0, 255, 0, 49, 0, 255, 0, 226, 0, 255]
+    for i in 0..decoded.pixels.len() { assert decoded.pixels[i] == expected[i] }
+}
+
+test "public decode returns full JPEG" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/tiny.jpg")?
+        let decoded = image.decode(bytes, image.Caps.default())?
+        assert decoded.w == 8 && decoded.h == 8 && decoded.pixels.len() == 256
+    }
+}
+
+test "tiny baseline JPEG decodes" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/tiny.jpg")?
+        let decoded = image.jpeg_decode(bytes, image.Caps.default(), 8)?
+        assert decoded.w == 8 && decoded.h == 8
+        assert decoded.pixels.len() == 256
+    }
+}
+
+test "full IDCT saturates a large AC excursion in a restart interval" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/restart-run-b.jpg")?
+        let decoded = image.decode(bytes, image.Caps.default())?
+        let at = (0u64 * 227 + 3) * 4
+        assert std.bytes.eq(decoded.pixels.view_of()[at..at + 4], [255u8, 52, 206, 255])
+        let scalar = image.jpeg_decode(bytes, image.Caps.default(), 8)?
+        assert std.bytes.eq(scalar.pixels.view_of()[at..at + 4], [0u8, 234, 206, 255])
+    }
+}
+
+test "CMYK multiplies by inverted black with nearest-byte rounding" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/cmyk-1.jpg")?
+        let decoded = image.decode(bytes, image.Caps.default())?
+        assert std.bytes.eq(decoded.pixels.view_of()[140..144], [170u8, 187, 158, 255])
+        let scalar = image.jpeg_decode(bytes, image.Caps.default(), 8)?
+        assert std.bytes.eq(scalar.pixels.view_of()[140..144], [170u8, 186, 158, 255])
+    }
+}
+
+test "decode_into matches decode byte-for-byte across odd dimensions and fixtures" {
+    let caps = image.Caps.default()
+    let dims: [(u32, u32); 6] = [(1, 1), (7, 5), (17, 13), (19, 20), (35, 24), (37, 29)]
+    for d in dims {
+        let (w, h) = d
+        let n = w.to_u64() * h.to_u64() * 4
+        let raw: Vec<u8> = Vec.with_capacity_u8(n)
+        for y in 0..h {
+            for x in 0..w {
+                raw.push(((x * 37 + y * 19 + 7) & 255).to_u8())
+                raw.push(((x * 13 + y * 53 + 11) & 255).to_u8())
+                raw.push(((241u32.wrapping_sub(x * 29 + y * 17)) & 255).to_u8())
+                raw.push(255)
+            }
+        }
+        let src = image.Image { w, h, pixels: move raw }
+        let enc420 = image.jpeg_encode_420(src, 85)?
+        let enc444 = image.jpeg_encode(src, 85)?
+        for enc in [enc420.view_of(), enc444.view_of()] {
+            let expected = image.decode(enc, caps)?
+            let out: Vec<u8> = Vec.filled(3 + n + 64, 0x5au8)
+            out[0] = 0x11
+            out[1] = 0x22
+            out[2] = 0x33
+            out.truncate(3)
+            let hdr = image.decode_into(enc, caps, mut out)?
+            assert hdr.w == w && hdr.h == h && hdr.format == .Jpeg
+            assert out.len() == 3 + n
+            assert std.bytes.eq(out.view_of()[0..3], [0x11u8, 0x22, 0x33])
+            assert std.bytes.eq(out.view_of()[3..out.len()], expected.pixels.view_of())
+        }
+    }
+    provide { std.sys.SystemFs } {
+        for path in [
+            "pkg/image/fixtures/jpeg/gray.jpg",
+            "pkg/image/fixtures/jpeg/progressive.jpg",
+            "pkg/image/fixtures/jpeg/cmyk-1.jpg",
+            "pkg/image/fixtures/jpeg/restart.jpg",
+            "pkg/image/fixtures/jpeg/tiny.jpg",
+        ] {
+            let bytes = std.sys.Fs.read(path)?
+            let expected = image.decode(bytes, caps)?
+            let out: Vec<u8> = Vec.filled(expected.pixels.len() + 64, 0x5au8)
+            out.clear()
+            let hdr = image.decode_into(bytes, caps, mut out)?
+            assert hdr.w == expected.w && hdr.h == expected.h
+            assert std.bytes.eq(out.view_of(), expected.pixels.view_of())
+        }
+    }
+}
+
+test "decode_into leaves out unchanged on corrupt, unsupported, or oversized input" {
+    let raw: Vec<u8> = Vec.filled(16u64 * 16 * 4, 120)
+    let valid = image.jpeg_encode_420(image.Image { w: 16, h: 16, pixels: move raw }, 80)?
+    let truncated = valid.view_of()[0..valid.len() / 2]
+    let out: Vec<u8> = [0xaa, 0xbb, 0xcc, 0xdd]
+    let r_trunc: bool = try { let _ = image.decode_into(truncated, image.Caps.default(), mut out)?; false } catch { err => err is image.Error.Malformed }
+    assert r_trunc && out.len() == 4 && std.bytes.eq(out.view_of(), [0xaau8, 0xbb, 0xcc, 0xdd])
+    let r_unsup: bool = try { let _ = image.decode_into(b"NOTANIMAGE", image.Caps.default(), mut out)?; false } catch { err => err is image.Error.Unsupported }
+    assert r_unsup && out.len() == 4 && std.bytes.eq(out.view_of(), [0xaau8, 0xbb, 0xcc, 0xdd])
+    let r_cap: bool = try { let _ = image.decode_into(valid.view_of(), image.Caps { max_pixels: 4 }, mut out)?; false } catch { err => err is image.Error.PixelLimit { .. } }
+    assert r_cap && out.len() == 4 && std.bytes.eq(out.view_of(), [0xaau8, 0xbb, 0xcc, 0xdd])
+    // Scaled decode_jpeg_into and non-JPEG decode_into match their allocating counterparts.
+    let scaled_ref = image.jpeg_decode_with(valid.view_of(), image.Caps.default(), image.JpegOptions { scale: 4 })?
+    out.clear()
+    let (sw, sh) = image.decode_jpeg_into(valid.view_of(), image.Caps.default(), image.JpegOptions { scale: 4 }, mut out)?
+    assert sw == scaled_ref.w && sh == scaled_ref.h && std.bytes.eq(out.view_of(), scaled_ref.pixels.view_of())
+    let png_bytes = image.png_encode(scaled_ref)?
+    let png_ref = image.decode(png_bytes.view_of(), image.Caps.default())?
+    out.clear()
+    let png_hdr = image.decode_into(png_bytes.view_of(), image.Caps.default(), mut out)?
+    assert png_hdr.format == .Png && png_hdr.w == png_ref.w && png_hdr.h == png_ref.h
+    assert std.bytes.eq(out.view_of(), png_ref.pixels.view_of())
+}
+
+test "decode_into reuses output capacity and render_into does zero warm heap allocations" {
+    let w: u32 = 128
+    let h: u32 = 128
+    let n = w.to_u64() * h.to_u64() * 4
+    let raw1: Vec<u8> = Vec.filled(n, 200)
+    let raw2: Vec<u8> = Vec.with_capacity_u8(n)
+    for y in 0..h {
+        for x in 0..w {
+            raw2.push(((x * 3 + y * 5) & 255).to_u8())
+            raw2.push(((x * 7 + y + 17) & 255).to_u8())
+            raw2.push(((x + y * 9 + 41) & 255).to_u8())
+            raw2.push(255)
+        }
+    }
+    let enc1 = image.jpeg_encode_420(image.Image { w, h, pixels: move raw1 }, 80)?
+    let enc2 = image.jpeg_encode_420(image.Image { w, h, pixels: move raw2 }, 80)?
+    let data2 = enc2.view_of()
+    let caps = image.Caps.default()
+    let out: Vec<u8> = []
+    let h1 = image.decode_into(enc1.view_of(), caps, mut out)?
+    assert h1.w == w && h1.h == h && out.len() == n
+    let first = out.clone()
+    for i in 0..n { out[i] = 0x5au8 }
+    out.clear()
+    let b_warm0 = std.perf.heap_bytes()
+    let h2 = image.decode_into(data2, caps, mut out)?
+    let b_warm = std.perf.heap_bytes() - b_warm0
+    assert h2.w == w && h2.h == h && !std.bytes.eq(out.view_of(), first.view_of())
+    let b_cold0 = std.perf.heap_bytes()
+    let cold = image.decode(data2, caps)?
+    let b_cold = std.perf.heap_bytes() - b_cold0
+    assert std.bytes.eq(out.view_of(), cold.pixels.view_of())
+    assert b_cold >= b_warm + n
+
+    // render_into itself performs zero heap allocations on a warm poisoned buffer with decoded planes.
+    let y_plane: Vec<u8> = Vec.filled((w * h).to_u64(), 190)
+    let cb_plane: Vec<u8> = Vec.filled(((w / 2) * (h / 2)).to_u64(), 128)
+    let cr_plane: Vec<u8> = Vec.filled(((w / 2) * (h / 2)).to_u64(), 128)
+    let comps: Vec<image.jpeg.Component> = [
+        image.jpeg.Component { id: 1, h: 2, v: 2, tq: 0, actual_x: w / 8, actual_y: h / 8, alloc_x: w / 8, alloc_y: h / 8, quant: [0; 64], quant_latched: true, coeffs: [], plane: move y_plane },
+        image.jpeg.Component { id: 2, h: 1, v: 1, tq: 0, actual_x: w / 16, actual_y: h / 16, alloc_x: w / 16, alloc_y: h / 16, quant: [0; 64], quant_latched: true, coeffs: [], plane: move cb_plane },
+        image.jpeg.Component { id: 3, h: 1, v: 1, tq: 0, actual_x: w / 16, actual_y: h / 16, alloc_x: w / 16, alloc_y: h / 16, quant: [0; 64], quant_latched: true, coeffs: [], plane: move cr_plane },
+    ]
+    let meta = image.jpeg.Metadata { w, h, max_h: 2, max_v: 2, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7, progressive: false }
+    for i in 0..n { out[i] = 0x5au8 }
+    out.clear()
+    let a0 = std.perf.heap_allocs()
+    let (rw, rh) = image.jpeg.render_into(mut comps, meta, image.JpegOptions {}, mut out)?
+    assert std.perf.heap_allocs() == a0
+    assert rw == w && rh == h && out.len() == n
+    for i in 0..(w * h).to_u64() {
+        let at = i * 4
+        assert out[at] == 190 && out[at + 1] == 190 && out[at + 2] == 190 && out[at + 3] == 255
+    }
+}
+
+test "sample_component rejects invalid scale, zero dimensions, and short planes" {
+    let ok_comp = image.jpeg.Component { id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: false, coeffs: [], plane: Vec.filled<u8>(16, 77u8) }
+    ok_comp.plane[9] = 42u8
+    let ok_meta = image.jpeg.Metadata { w: 2, h: 2, max_h: 1, max_v: 1, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 0, progressive: false }
+    assert image.jpeg.sample_component(ok_comp, ok_meta, 1, 1, 8)? == 42u8
+
+    for bad_scale in [0u32, 3, 5, 7, 16, std.u32.MAX] {
+        assert (try { let _ = image.jpeg.sample_component(ok_comp, ok_meta, 0, 0, bad_scale)?; false } catch { e => e is image.Error.Unsupported })
+    }
+    let bad_h = image.jpeg.Component { id: 1, h: 0, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: false, coeffs: [], plane: Vec.filled<u8>(16, 0u8) }
+    assert (try { let _ = image.jpeg.sample_component(bad_h, ok_meta, 0, 0, 8)?; false } catch { e => e is image.Error.Malformed })
+    let bad_v = image.jpeg.Component { id: 1, h: 1, v: 0, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: false, coeffs: [], plane: Vec.filled<u8>(16, 0u8) }
+    assert (try { let _ = image.jpeg.sample_component(bad_v, ok_meta, 0, 0, 8)?; false } catch { e => e is image.Error.Malformed })
+    let bad_max_h = image.jpeg.Metadata { w: 2, h: 2, max_h: 0, max_v: 1, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 0, progressive: false }
+    assert (try { let _ = image.jpeg.sample_component(ok_comp, bad_max_h, 0, 0, 8)?; false } catch { e => e is image.Error.Malformed })
+    let bad_w = image.jpeg.Metadata { w: 0, h: 2, max_h: 1, max_v: 1, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 0, progressive: false }
+    assert (try { let _ = image.jpeg.sample_component(ok_comp, bad_w, 0, 0, 8)?; false } catch { e => e is image.Error.Malformed })
+    let bad_alloc = image.jpeg.Component { id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 0, alloc_y: 1, quant: [0; 64], quant_latched: false, coeffs: [], plane: Vec.filled<u8>(16, 0u8) }
+    assert (try { let _ = image.jpeg.sample_component(bad_alloc, ok_meta, 0, 0, 8)?; false } catch { e => e is image.Error.Malformed })
+    // stride = 8, down_w = 2, down_h = 2 requires (2 - 1) * 8 + 2 = 10 bytes; 9 fails.
+    let short_plane = image.jpeg.Component { id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: false, coeffs: [], plane: Vec.filled<u8>(9, 0u8) }
+    assert (try { let _ = image.jpeg.sample_component(short_plane, ok_meta, 0, 0, 8)?; false } catch { e => e is image.Error.Malformed })
+}
+
+test "idct_block_q32 accepts exact and high-index destination plane bounds" {
+    // pkg/image declares caps: [] (no .Ffi), so TrapChild cannot fork here; short planes,
+    // wrapping strides, and invalid scales are rejected at runtime by `requires` on
+    // `idct_block_q32` and `idct8`.
+    let coeffs = [0i16; 64]
+    let ac_coeffs = [0i16; 64]
+    ac_coeffs[1] = 8
+    let q32 = [1i32; 64]
+    let p8: Vec<u8> = Vec.filled<u8>(64, 0u8)
+    let p4: Vec<u8> = Vec.filled<u8>(16, 0u8)
+    let p2: Vec<u8> = Vec.filled<u8>(4, 0u8)
+    let p1: Vec<u8> = Vec.filled<u8>(1, 0u8)
+    image.jpeg.idct_block_q32(coeffs, 0, q32, 8, .Scalar, mut p8, 8, 0, 0)
+    image.jpeg.idct_block_q32(coeffs, 0, q32, 4, .Scalar, mut p4, 4, 0, 0)
+    image.jpeg.idct_block_q32(coeffs, 0, q32, 2, .Scalar, mut p2, 2, 0, 0)
+    image.jpeg.idct_block_q32(coeffs, 0, q32, 1, .Scalar, mut p1, 1, 0, 0)
+    assert p8[63] == 128u8 && p4[15] == 128u8 && p2[3] == 128u8 && p1[0] == 128u8
+
+    // Tight offset plane: (by + 7) * stride + bx + 8 = 8 * 10 + 1 + 8 = 89 bytes.
+    let off8: Vec<u8> = Vec.filled<u8>(89, 0x5au8)
+    image.jpeg.idct_block_q32(coeffs, 0, q32, 8, .Scalar, mut off8, 10, 1, 1)
+    for i in 0..10u64 { assert off8[i] == 0x5au8 }
+    assert off8[10] == 0x5au8 && off8[11] == 128u8 && off8[80] == 0x5au8 && off8[88] == 128u8
+
+    // scale == 1 with by == 0 ignores stride without dividing by zero or overflowing.
+    let p1_max: Vec<u8> = Vec.filled<u8>(1, 0x5au8)
+    image.jpeg.idct_block_q32(coeffs, 0, q32, 1, .Scalar, mut p1_max, std.u64.MAX, 0, 0)
+    assert p1_max[0] == 128u8
+
+    // by == u32.MAX with stride == 0 widens before adding row offsets in idct4/idct2.
+    let hi4: Vec<u8> = Vec.filled<u8>(4, 0x5au8)
+    let hi2: Vec<u8> = Vec.filled<u8>(2, 0x5au8)
+    image.jpeg.idct_block_q32(ac_coeffs, 0, q32, 4, .Scalar, mut hi4, 0, 0, std.u32.MAX)
+    image.jpeg.idct_block_q32(ac_coeffs, 0, q32, 2, .Scalar, mut hi2, 0, 0, std.u32.MAX)
+    assert hi4[0] != 0x5au8 && hi4[3] != 0x5au8 && hi2[0] != 0x5au8 && hi2[1] != 0x5au8
+}
+
+test "baseline 4:2:2 and gray stream decoders fail on zero alloc_x" {
+    let dc = image.jpeg.Huffman { present: true, counts: image.jpeg.DEFAULT_DC_LUMA_COUNTS, symbols: image.jpeg.DEFAULT_DC_SYMBOLS[0..12].to_vec() }
+    let ac = image.jpeg.Huffman { present: true, counts: image.jpeg.DEFAULT_AC_LUMA_COUNTS, symbols: image.jpeg.DEFAULT_AC_LUMA_SYMBOLS[0..162].to_vec() }
+    image.jpeg.build_prefix(mut dc)?
+    image.jpeg.build_prefix(mut ac)?
+    let q = [16u16; 64]
+    let data = [0u8; 16]
+    let seg = image.jpeg.Segment { start: 0u64, end: 16u64 }
+    let dst = [0x5au8; 512]
+    let m422 = image.jpeg.Metadata { w: 16u32, h: 8u32, max_h: 2u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+    let mgray = image.jpeg.Metadata { w: 8u32, h: 8u32, max_h: 1u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 1u32, progressive: false }
+    assert (try { image.jpeg.decode_baseline_422_stream(data[0..16], seg, m422, dc, ac, dc, ac, dc, ac, q, q, q, 0u32, 1u32, 1u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_422_stream(data[0..16], seg, m422, dc, ac, dc, ac, dc, ac, q, q, q, 2u32, 0u32, 1u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_422_stream(data[0..16], seg, m422, dc, ac, dc, ac, dc, ac, q, q, q, 2u32, 1u32, 0u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { image.jpeg.decode_baseline_gray_stream(data[0..16], seg, mgray, dc, ac, q, 0u32, .Pillow, mut dst)?; false } catch { e => e is image.Error.Malformed })
+    for i in 0..512u64 { assert dst[i] == 0x5au8 }
+    // Empty dimensions still return cleanly before checking alloc_x.
+    let m_empty = image.jpeg.Metadata { w: 0u32, h: 8u32, max_h: 2u32, max_v: 1u32, restart_interval: 0u32, adobe_transform: 0u8, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 7u32, progressive: false }
+    image.jpeg.decode_baseline_422_stream(data[0..16], seg, m_empty, dc, ac, dc, ac, dc, ac, q, q, q, 0u32, 0u32, 0u32, .Pillow, mut dst)?
+    image.jpeg.decode_baseline_gray_stream(data[0..16], seg, m_empty, dc, ac, q, 0u32, .Pillow, mut dst)?
+}
+
+test "build_prefix rejects oversubscribed or short tables and accepts full trees" {
+    // Previously built table resets built to false on failure.
+    let tbl = image.jpeg.Huffman.empty()
+    tbl.present = true
+    tbl.counts[1] = 1u8
+    tbl.symbols = [0x55u8]
+    image.jpeg.build_prefix(mut tbl)?
+    assert tbl.built
+
+    // Short symbols in length <= 10 branch.
+    tbl.counts[1] = 2u8
+    assert (try { image.jpeg.build_prefix(mut tbl)?; false } catch { e => e is image.Error.Malformed })
+    assert !tbl.built
+
+    // Short symbols in length > 10 branch.
+    let short_long = image.jpeg.Huffman.empty()
+    short_long.present = true
+    short_long.counts[11] = 1u8
+    assert (try { image.jpeg.build_prefix(mut short_long)?; false } catch { e => e is image.Error.Malformed })
+    assert !short_long.built
+
+    // Oversubscribed at length 1 (3 > 2^1).
+    let over1 = image.jpeg.Huffman { present: true, counts: [0u8; 17], symbols: [0u8, 1u8, 2u8] }
+    over1.counts[1] = 3u8
+    assert (try { image.jpeg.build_prefix(mut over1)?; false } catch { e => e is image.Error.Malformed })
+    assert !over1.built
+
+    // Oversubscribed after a full 1-bit tree.
+    let over2 = image.jpeg.Huffman { present: true, counts: [0u8; 17], symbols: [0u8, 1u8, 2u8] }
+    over2.counts[1] = 2u8
+    over2.counts[2] = 1u8
+    assert (try { image.jpeg.build_prefix(mut over2)?; false } catch { e => e is image.Error.Malformed })
+
+    // Oversubscribed at length 11 after filling all 1024 primary slots.
+    let full10_counts = [0u8; 17]
+    for i in 1..10u64 { full10_counts[i] = 1u8 }
+    full10_counts[10] = 2u8
+    let full10 = image.jpeg.Huffman { present: true, counts: full10_counts, symbols: Vec.filled<u8>(11, 0x01u8) }
+    image.jpeg.build_prefix(mut full10)?
+    assert full10.built && full10.prefix[1023] != image.jpeg.HUFF_SLOW
+
+    let over11 = image.jpeg.Huffman { present: true, counts: full10_counts, symbols: Vec.filled<u8>(12, 0x01u8) }
+    over11.counts[11] = 1u8
+    assert (try { image.jpeg.build_prefix(mut over11)?; false } catch { e => e is image.Error.Malformed })
+
+    // Exact full 16-bit tree succeeds; one extra symbol at length 16 fails.
+    let full16_counts = [0u8; 17]
+    for i in 1..16u64 { full16_counts[i] = 1u8 }
+    full16_counts[16] = 2u8
+    let full16 = image.jpeg.Huffman { present: true, counts: full16_counts, symbols: Vec.filled<u8>(17, 0x01u8) }
+    image.jpeg.build_prefix(mut full16)?
+    assert full16.built
+
+    let over16 = image.jpeg.Huffman { present: true, counts: full16_counts, symbols: Vec.filled<u8>(18, 0x01u8) }
+    over16.counts[16] = 3u8
+    assert (try { image.jpeg.build_prefix(mut over16)?; false } catch { e => e is image.Error.Malformed })
+
+    // Empty table builds cleanly with every primary slot marked slow.
+    let empty = image.jpeg.Huffman.empty()
+    image.jpeg.build_prefix(mut empty)?
+    assert empty.built && empty.prefix[0] == image.jpeg.HUFF_SLOW && empty.prefix[1023] == image.jpeg.HUFF_SLOW
+}
+
+test "default_huffman accepts length-two tables and keeps present entries" {
+    // pkg/image omits the external trap-child capability, so shorter vectors (len < 2)
+    // are enforced at runtime by `requires dc.len() >= 2 && ac.len() >= 2`.
+    let custom_dc = image.jpeg.Huffman.empty()
+    custom_dc.present = true
+    custom_dc.counts[1] = 1u8
+    custom_dc.symbols = [0x07u8]
+    let custom_ac = image.jpeg.Huffman.empty()
+    custom_ac.present = true
+    custom_ac.counts[1] = 1u8
+    custom_ac.symbols = [0x00u8]
+    let dc: Vec<image.jpeg.Huffman> = [move custom_dc, image.jpeg.Huffman.empty()]
+    let ac: Vec<image.jpeg.Huffman> = [image.jpeg.Huffman.empty(), move custom_ac]
+    image.jpeg.default_huffman(mut dc, mut ac)
+    assert dc[0].present && dc[0].symbols.len() == 1 && dc[0].symbols[0] == 0x07u8
+    assert dc[1].present && dc[1].symbols.len() == 12
+    assert ac[0].present && ac[0].symbols.len() == 162
+    assert ac[1].present && ac[1].symbols.len() == 1 && ac[1].symbols[0] == 0x00u8
+    image.jpeg.build_prefix(mut dc[1])?
+    image.jpeg.build_prefix(mut ac[0])?
+}
+
+test "huff_decode rejects out-of-range bounds, inverted cursors, and oversized bit counts" {
+    let tbl = image.jpeg.Huffman.empty()
+    tbl.present = true
+    tbl.counts[1] = 1u8
+    tbl.symbols = [0x55u8]
+    image.jpeg.build_prefix(mut tbl)?
+
+    let data: [u8] = [0x00u8, 0x00u8, 0x00u8, 0x00u8]
+
+    // end > data.len() fails without mutating cursor.
+    let b1 = image.jpeg.Bits { at: 0, buffer: 0, count: 0 }
+    assert (try { let _ = image.jpeg.huff_decode(data, mut b1, 5, tbl, false)?; false } catch { e => e is image.Error.Malformed })
+    assert b1.at == 0 && b1.count == 0
+
+    let b2 = image.jpeg.Bits { at: 0, buffer: 0, count: 16 }
+    assert (try { let _ = image.jpeg.huff_decode(data, mut b2, std.u64.MAX, tbl, false)?; false } catch { e => e is image.Error.Malformed })
+    assert b2.at == 0 && b2.count == 16
+
+    // bits.at > end fails instead of wrapping end - at in bits_refill.
+    let b3 = image.jpeg.Bits { at: 3, buffer: 0, count: 0 }
+    assert (try { let _ = image.jpeg.huff_decode(data, mut b3, 2, tbl, false)?; false } catch { e => e is image.Error.Malformed })
+    assert b3.at == 3 && b3.count == 0
+
+    let b4 = image.jpeg.Bits { at: std.u64.MAX, buffer: 0, count: 0 }
+    assert (try { let _ = image.jpeg.huff_decode(data, mut b4, 4, tbl, false)?; false } catch { e => e is image.Error.Malformed })
+    assert b4.at == std.u64.MAX && b4.count == 0
+
+    // bits.count > 64 fails cleanly instead of overflowing shift amounts.
+    let unbuilt = image.jpeg.Huffman.empty()
+    unbuilt.present = true
+    unbuilt.counts[1] = 1u8
+    unbuilt.symbols = [0x55u8]
+    let b5 = image.jpeg.Bits { at: 0, buffer: 0, count: 65 }
+    assert (try { let _ = image.jpeg.huff_decode(data, mut b5, 4, unbuilt, false)?; false } catch { e => e is image.Error.Malformed })
+    assert b5.count == 65
+
+    // Exact end-of-slice boundary: empty buffer fails EOF; buffered bit decodes cleanly.
+    let b6 = image.jpeg.Bits { at: 4, buffer: 0, count: 0 }
+    assert (try { let _ = image.jpeg.huff_decode(data, mut b6, 4, tbl, false)?; false } catch { e => e is image.Error.Malformed })
+    let b7 = image.jpeg.Bits { at: 4, buffer: 0, count: 1 }
+    assert image.jpeg.huff_decode(data, mut b7, 4, tbl, false)? == 0x55u8
+    assert b7.at == 4 && b7.count == 0
+
+    // Truncated 0xff right before `end` does not read past `end` even when data[end] == 0x00.
+    let stuffed: [u8] = [0xffu8, 0x00u8]
+    let b8 = image.jpeg.Bits { at: 0, buffer: 0, count: 0 }
+    assert (try { let _ = image.jpeg.huff_decode(stuffed, mut b8, 1, tbl, false)?; false } catch { e => e is image.Error.Malformed })
+
+    // Corrupted valoffset in a built table fails instead of trapping out of bounds.
+    let bad_built = image.jpeg.Huffman.empty()
+    bad_built.present = true
+    bad_built.built = true
+    bad_built.prefix = [image.jpeg.HUFF_SLOW; 1024]
+    bad_built.maxcode[11] = 2047i32
+    bad_built.valoffset[11] = std.i32.MAX
+    let b9 = image.jpeg.Bits { at: 0, buffer: 0, count: 0 }
+    assert (try { let _ = image.jpeg.huff_decode(data, mut b9, 4, bad_built, false)?; false } catch { e => e is image.Error.Malformed })
+}
+
+test "decode_frame rejects mismatched headers and enforces max_pixels on frame dimensions" {
+    provide { std.sys.SystemFs } {
+        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/baseline.jpg")?
+        let (hdr, probe_frame) = image.jpeg.read_frame(bytes, image.Caps.default())?
+        let _ = move probe_frame
+        assert hdr.w > 1 && hdr.h > 1 && hdr.channels == 3
+        let tiny_caps = image.Caps { max_pixels: 4 }
+        let jpeg_cfg = image.JpegOptions {}
+
+        let (_, f_w) = image.jpeg.read_frame(bytes, image.Caps.default())?
+        let bad_w = image.Header { w: 1, ..hdr }
+        assert (try { let _ = image.jpeg.decode_frame(bytes, bad_w, move f_w, tiny_caps, jpeg_cfg)?; false } catch { e => e is image.Error.Malformed })
+
+        let (_, f_h) = image.jpeg.read_frame(bytes, image.Caps.default())?
+        let bad_h = image.Header { h: 1, ..hdr }
+        assert (try { let _ = image.jpeg.decode_frame(bytes, bad_h, move f_h, tiny_caps, jpeg_cfg)?; false } catch { e => e is image.Error.Malformed })
+
+        let (_, f_ch) = image.jpeg.read_frame(bytes, image.Caps.default())?
+        let bad_ch = image.Header { channels: 1, ..hdr }
+        assert (try { let _ = image.jpeg.decode_frame(bytes, bad_ch, move f_ch, image.Caps.default(), jpeg_cfg)?; false } catch { e => e is image.Error.Malformed })
+
+        let (_, f_ch32) = image.jpeg.read_frame(bytes, image.Caps.default())?
+        let bad_ch32 = image.Header { channels: 32, ..hdr }
+        assert (try { let _ = image.jpeg.decode_frame(bytes, bad_ch32, move f_ch32, image.Caps.default(), jpeg_cfg)?; false } catch { e => e is image.Error.Malformed })
+
+        // decode_frame_into also rejects mismatch and preserves existing output bytes.
+        let (_, f_into) = image.jpeg.read_frame(bytes, image.Caps.default())?
+        let out: Vec<u8> = [0x5au8, 0x5au8, 0x5au8, 0x5au8]
+        assert (try { let _ = image.jpeg.decode_frame_into(bytes, bad_w, move f_into, tiny_caps, jpeg_cfg, mut out)?; false } catch { e => e is image.Error.Malformed })
+        assert out.len() == 4 && out[0] == 0x5au8 && out[3] == 0x5au8
+
+        // Matching header with tight cap fails PixelLimit; exact cap succeeds.
+        let pixels = hdr.w.to_u64() * hdr.h.to_u64()
+        let (_, f_cap) = image.jpeg.read_frame(bytes, image.Caps.default())?
+        assert (try { let _ = image.jpeg.decode_frame(bytes, hdr, move f_cap, image.Caps { max_pixels: pixels - 1 }, jpeg_cfg)?; false } catch { e => e is image.Error.PixelLimit { .. } })
+
+        let (_, f_ok) = image.jpeg.read_frame(bytes, image.Caps.default())?
+        let decoded = image.jpeg.decode_frame(bytes, hdr, move f_ok, image.Caps { max_pixels: pixels }, jpeg_cfg)?
+        assert decoded.w == hdr.w && decoded.h == hdr.h
+
+        // 4-channel CMYK and YCCK frames match header.channels == frame.components.len().
+        for path in ["pkg/image/fixtures/jpeg/cmyk-1.jpg", "pkg/image/fixtures/jpeg/ycck.jpg"] {
+            let raw = std.sys.Fs.read(path)?
+            let (ch_hdr, ch_frame) = image.jpeg.read_frame(raw, image.Caps.default())?
+            assert ch_hdr.channels == 4
+            let img = image.jpeg.decode_frame(raw, ch_hdr, move ch_frame, image.Caps.default(), jpeg_cfg)?
+            assert img.w == ch_hdr.w && img.h == ch_hdr.h
+        }
+    }
+}
+
+test "jpeg ceil_div and scaled_dimension avoid intermediate u32 overflow" {
+    assert image.jpeg.ceil_div(0u32, 8u32) == 0u32
+    assert image.jpeg.ceil_div(std.u32.MAX, 1u32) == std.u32.MAX
+    assert image.jpeg.ceil_div(std.u32.MAX, 2u32) == 2_147_483_648u32
+    assert image.jpeg.ceil_div(std.u32.MAX, 8u32) == 536_870_912u32
+    assert image.jpeg.ceil_div(std.u32.MAX, std.u32.MAX) == 1u32
+    assert image.jpeg.scaled_dimension(0u32, std.u32.MAX)? == 0u32
+    assert image.jpeg.scaled_dimension(std.u32.MAX, 0u32)? == 0u32
+    assert image.jpeg.scaled_dimension(std.u32.MAX, 1u32)? == 536_870_912u32
+    assert image.jpeg.scaled_dimension(std.u32.MAX, 7u32)? == 3_758_096_384u32
+    assert image.jpeg.scaled_dimension(std.u32.MAX, 8u32)? == std.u32.MAX
+    assert image.jpeg.scaled_dimension(3_817_748_706u32, 9u32)? == std.u32.MAX
+    assert (try image.jpeg.scaled_dimension(3_817_748_707u32, 9u32)) is .Err(std.Overflow {})
+    assert (try image.jpeg.scaled_dimension(std.u32.MAX, 9u32)) is .Err(std.Overflow {})
+    assert (try image.jpeg.scaled_dimension(std.u32.MAX, std.u32.MAX)) is .Err(std.Overflow {})
+}
+
+test "jpeg render validates comp_len, plane size overflow, and coeff count before mutating" {
+    let meta = image.jpeg.Metadata {
+        w: 8, h: 8, max_h: 1, max_v: 1, restart_interval: 0, adobe_transform: 0,
+        has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 1, progressive: true,
+    }
+    let short_c = image.jpeg.Component {
+        id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1,
+        quant: [1; 64], quant_latched: true, coeffs: [], plane: [],
+    }
+    let cs1: Vec<image.jpeg.Component> = [short_c]
+    let e1 = try { let _ = image.jpeg.render(mut cs1, meta, image.JpegOptions {})?; false } catch { e => e is image.Error.Malformed }
+    assert e1
+
+    let big_c = image.jpeg.Component {
+        id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1u32 << 30, alloc_y: 1u32 << 30,
+        quant: [1; 64], quant_latched: true, coeffs: [], plane: [],
+    }
+    let cs2: Vec<image.jpeg.Component> = [big_c]
+    let e2 = try { let _ = image.jpeg.render(mut cs2, meta, image.JpegOptions {})?; false } catch { e => e is image.Error.PixelLimit { .. } }
+    assert e2
+
+    // Invalid comp_len (2) fails Unsupported without mutating component 0's coeffs or plane.
+    let ok0 = image.jpeg.Component {
+        id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1,
+        quant: [1; 64], quant_latched: true, coeffs: Vec.filled(64u64, 0i16), plane: [],
+    }
+    let ok1 = image.jpeg.Component {
+        id: 2, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1,
+        quant: [1; 64], quant_latched: true, coeffs: Vec.filled(64u64, 0i16), plane: [],
+    }
+    let cs3: Vec<image.jpeg.Component> = [ok0, ok1]
+    let e3 = try { let _ = image.jpeg.render(mut cs3, meta, image.JpegOptions {})?; false } catch { e => e is image.Error.Unsupported }
+    assert e3 && cs3[0].coeffs.len() == 64u64 && cs3[0].plane.len() == 0u64
+}
+
+test "jpeg render_ycc_420_dst accepts tightly-ended chroma planes without OOB slice" {
+    let meta = image.jpeg.Metadata {
+        w: 18, h: 4, max_h: 2, max_v: 2, restart_interval: 0, adobe_transform: 0,
+        has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 3, progressive: false,
+    }
+    let cy = image.jpeg.Component {
+        id: 1, h: 2, v: 2, tq: 0, actual_x: 3, actual_y: 2, alloc_x: 3, alloc_y: 2,
+        quant: [1; 64], quant_latched: true, coeffs: [], plane: Vec.filled(90u64, 128u8),
+    }
+    let cb = image.jpeg.Component {
+        id: 2, h: 1, v: 1, tq: 1, actual_x: 2, actual_y: 2, alloc_x: 2, alloc_y: 2,
+        quant: [1; 64], quant_latched: true, coeffs: [], plane: Vec.filled(25u64, 128u8),
+    }
+    let cr = image.jpeg.Component {
+        id: 3, h: 1, v: 1, tq: 1, actual_x: 2, actual_y: 2, alloc_x: 2, alloc_y: 2,
+        quant: [1; 64], quant_latched: true, coeffs: [], plane: Vec.filled(25u64, 128u8),
+    }
+    let cs: Vec<image.jpeg.Component> = [cy, cb, cr]
+    let img = image.jpeg.render(mut cs, meta, image.JpegOptions {})?
+    assert img.w == 18 && img.h == 4 && img.pixels.len() == 18u64 * 4u64 * 4u64
+}

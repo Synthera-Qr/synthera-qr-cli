@@ -1,0 +1,1787 @@
+namespace image.tests
+
+pub fn zlib_stored(raw: [u8]) -> Vec<u8> {
+    if raw.len > 65535 { return [] }
+    zlib_empty_blocks(raw, 0)
+}
+
+pub fn zlib_empty_blocks(raw: [u8], count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(raw.len + count * 5 + 11)
+    out.push_bytes(b"\x78\x01")
+    for _ in 0..count { out.push_bytes(b"\x00\x00\x00\xff\xff") }
+    out.push(1)
+    out.push(raw.len.to_u8())
+    out.push((raw.len >> 8).to_u8())
+    let complement = (~raw.len.to_u32()) & 0xffff
+    out.push(complement.to_u8())
+    out.push((complement >> 8).to_u8())
+    out.push_bytes(raw)
+    put_be32(mut out, std.compress.deflate.adler32(raw))
+    out
+}
+
+@derive(Copy)
+priv struct PngHeader {
+    priv w: u32,
+    priv h: u32,
+    priv depth: u8 = 8,
+    priv color: u8 = 6,
+    priv interlace: u8 = 0,
+}
+
+priv fn start_png(header: PngHeader) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(100)
+    out.push_bytes(b"\x89PNG\x0d\x0a\x1a\x0a")
+    let ihdr: Vec<u8> = Vec.with_capacity_u8(13)
+    put_be32(mut ihdr, header.w)
+    put_be32(mut ihdr, header.h)
+    ihdr.push(header.depth)
+    ihdr.push(header.color)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(header.interlace)
+    chunk(mut out, b"IHDR", ihdr)
+    out
+}
+
+test "PNG Sub reconstruction and caller cap use exact bytes" {
+    let compressed = zlib_stored(b"\x01\x0a\x14\x1e\x28\x5a\x5a\x5a\x5a")
+    let bytes = make_test_png(2, 1, 8, 6, 0, b"", compressed)
+    let decoded = image.decode(bytes, image.Caps.default())?
+    assert std.bytes.eq(decoded.pixels, b"\x0a\x14\x1e\x28\x64\x6e\x78\x82")
+    let capped = try image.decode(bytes, image.Caps { max_pixels: 1 })
+    assert capped is .Err(.PixelLimit { w: 2, h: 1 })
+}
+
+test "PNG block budget allows image data plus bounded empty slack" {
+    let bytes = make_test_png(1, 1, 8, 6, 0, b"", zlib_empty_blocks(b"\x00\x01\x02\x03\x04", 20))
+    let decoded = image.decode(bytes, image.Caps { max_chunks: 16 })?
+    assert std.bytes.eq(decoded.pixels, b"\x01\x02\x03\x04")
+}
+
+test "PNG pixel bombs stop before IDAT decompression" {
+    let huge = png(100000, 100000, 8, 6, false)
+    let result = try image.decode(huge, image.Caps.default())
+    assert result is .Err(.PixelLimit { w: 100000, h: 100000 })
+}
+
+test "PNG masks tRNS samples to the image bit depth" {
+    let gray = start_png(PngHeader { w: 1, h: 1, color: 0 })
+    chunk(mut gray, b"tRNS", b"\x01\x02")
+    chunk(mut gray, b"IDAT", zlib_stored(b"\x00\x02"))
+    chunk(mut gray, b"IEND", b"")
+    let decoded = image.decode(gray, image.Caps.default())?
+    assert std.bytes.eq(decoded.pixels, b"\x02\x02\x02\x00")
+
+    let rgb = start_png(PngHeader { w: 1, h: 1, color: 2 })
+    chunk(mut rgb, b"tRNS", b"\x01\x0a\x00\x14\x00\x1e")
+    chunk(mut rgb, b"IDAT", zlib_stored(b"\x00\x0a\x14\x1e"))
+    chunk(mut rgb, b"IEND", b"")
+    let decoded = image.decode(rgb, image.Caps.default())?
+    assert std.bytes.eq(decoded.pixels, b"\x0a\x14\x1e\x00")
+}
+
+test "PNG enforces chunk caps and rejects data after IEND" {
+    let bytes = make_test_png(1, 1, 8, 6, 0, b"", zlib_stored(b"\x00\x01\x02\x03\x04"))
+    assert (try image.decode(bytes, image.Caps { max_chunks: 2 })) is .Err(.Malformed)
+    bytes.push(0)
+    assert (try image.decode(bytes, image.Caps.default())) is .Err(.Malformed)
+}
+
+test "PNG rebuilds all five filter types with exact pixels" {
+    let bytes = start_png(PngHeader { w: 3, h: 5, color: 2 })
+    chunk(mut bytes, b"IDAT", zlib_stored(b"\x01\x0a\x14\x1e\xbe\x1e\x1e\x7e\xc8\x1e\x02\x01\x02\x03\x61\x05\x01\xb9\x57\xad\x03\x73\x0b\x10\xda\xa2\x10\xb4\xc6\xe1\x04\x95\x44\x01\x1e\x6d\xb2\x01\x1e\x6d\x00\xfa\x18\x22\x2c\x36\x40\x4a\x8c\x5e"))
+    chunk(mut bytes, b"IEND", b"")
+    let decoded = image.decode(bytes, image.Caps.default())?
+    assert std.bytes.eq(decoded.pixels, b"\x0a\x14\x1e\xff\xc8\x32\x3c\xff\x46\xfa\x5a\xff\x0b\x16\x21\xff\x29\x37\x3d\xff\xff\x51\x07\xff\x78\x16\x20\xff\x2a\xc8\x3e\xff\x48\x52\x03\xff\x0d\x5a\x21\xff\x2b\x35\xf0\xff\x49\x53\x5d\xff\xfa\x18\x22\xff\x2c\x36\x40\xff\x4a\x8c\x5e\xff")
+}
+
+test "PNG decodes 16-bit RGBA, indexed 4-bit alpha and 1-bit gray exactly" {
+    let z = zlib_stored(b"\x00\x12\x34\x56\x78\x9a\xbc\xde\xf0\xff\xff\x00\x00\x80\x00\x7f\xff")
+    let rgba16 = make_test_png(2, 1, 16, 6, 0, b"", z)
+    let wide = image.decode(rgba16, image.Caps.default())?
+    assert std.bytes.eq(wide.pixels, b"\x12\x56\x9a\xde\xff\x00\x80\x7f")
+
+    let indexed = start_png(PngHeader { w: 3, h: 1, depth: 4, color: 3 })
+    chunk(mut indexed, b"PLTE", b"\xff\x00\x00\x00\xff\x00\x00\x00\xff")
+    chunk(mut indexed, b"tRNS", b"\x00\x80")
+    chunk(mut indexed, b"IDAT", zlib_stored(b"\x00\x01\x20"))
+    chunk(mut indexed, b"IEND", b"")
+    let paletted = image.decode(indexed, image.Caps.default())?
+    assert std.bytes.eq(paletted.pixels, b"\xff\x00\x00\x00\x00\xff\x00\x80\x00\x00\xff\xff")
+
+    let gray1 = make_test_png(1, 1, 1, 0, 0, b"", zlib_stored(b"\x00\x80"))
+    let monochrome = image.decode(gray1, image.Caps.default())?
+    assert std.bytes.eq(monochrome.pixels, b"\xff\xff\xff\xff")
+}
+
+test "PNG rejects a row whose filter byte is out of range" {
+    let bytes = make_test_png(1, 1, 8, 6, 0, b"", zlib_stored(b"\x05\x01\x02\x03\x04"))
+    assert (try image.decode(bytes, image.Caps.default())) is .Err(.Malformed)
+}
+
+test "PNG concatenates several IDAT chunks into one zlib stream" {
+    let bytes = start_png(PngHeader { w: 2, h: 1 })
+    let compressed = zlib_stored(b"\x00\x01\x02\x03\x04\x05\x06\x07\x08")
+    chunk(mut bytes, b"IDAT", compressed.view_of()[0..5])
+    chunk(mut bytes, b"IDAT", compressed.view_of()[5..compressed.len()])
+    chunk(mut bytes, b"IDAT", b"padding")
+    let crc = bytes.len() - 4
+    chunk(mut bytes, b"IEND", b"")
+    let decoded = image.decode(bytes, image.Caps.default())?
+    assert std.bytes.eq(decoded.pixels, b"\x01\x02\x03\x04\x05\x06\x07\x08")
+    bytes[crc] = bytes[crc] ^ 1
+    assert (try image.decode(bytes, image.Caps.default())) is .Err(.Malformed)
+}
+
+// -------------------- Regression tests --------------------
+
+fn w3_paeth_ref(a: i32, b: i32, c: i32) -> u8 {
+    let p = a + b - c
+    let da = if p >= a { p - a } else { a - p }
+    let db = if p >= b { p - b } else { b - p }
+    let dc = if p >= c { p - c } else { c - p }
+    (if da <= db && da <= dc { a } else if db <= dc { b } else { c }).to_u8()
+}
+
+priv fn w3_predict_ref(filter: u8, a: i32, b: i32, c: i32) -> u8 {
+    match filter {
+        0u8 => 0u8,
+        1u8 => a.to_u8(),
+        2u8 => b.to_u8(),
+        3u8 => ((a + b) >> 1).to_u8(),
+        _ => w3_paeth_ref(a, b, c),
+    }
+}
+
+fn w3_filter_ref(row: [u8], above: [u8], rgb: bool, mut out: [u8]) -> u8 {
+    let n = row.len()
+    let bpp: u64 = if rgb { 3u64 } else { 4u64 }
+    let npix = n / 4u64
+    let rbytes = npix * bpp
+    let has_up = above.len() >= n
+    let cur: Vec<u8> = Vec.filled(rbytes, 0u8)
+    let up: Vec<u8> = Vec.filled(rbytes, 0u8)
+    for x in 0..npix {
+        for c in 0..bpp {
+            cur[x * bpp + c] = row[x * 4u64 + c]
+            if has_up { up[x * bpp + c] = above[x * 4u64 + c] }
+        }
+    }
+    let best: u8 = 0u8
+    let best_score: u64 = std.u64.MAX
+    for f in 0..5u8 {
+        let score: u64 = 0u64
+        for i in 0..rbytes {
+            let x = cur[i].to_i32()
+            let a = if i >= bpp { cur[i - bpp].to_i32() } else { 0i32 }
+            let b = if has_up { up[i].to_i32() } else { 0i32 }
+            let c = if has_up && i >= bpp { up[i - bpp].to_i32() } else { 0i32 }
+            let pred = w3_predict_ref(f, a, b, c)
+            let d = x.to_u8().wrapping_sub(pred)
+            let mag = if d <= 128u8 { d.to_u64() } else { (256u64 - d.to_u64()) }
+            score += mag
+        }
+        if score < best_score { best_score = score; best = f }
+    }
+    out[0] = best
+    for i in 0..rbytes {
+        let x = cur[i].to_i32()
+        let a = if i >= bpp { cur[i - bpp].to_i32() } else { 0i32 }
+        let b = if has_up { up[i].to_i32() } else { 0i32 }
+        let c = if has_up && i >= bpp { up[i - bpp].to_i32() } else { 0i32 }
+        let pred = w3_predict_ref(best, a, b, c)
+        out[1u64 + i] = x.to_u8().wrapping_sub(pred)
+    }
+    best
+}
+
+fn w3_build_png(w: u32, h: u32, depth: u8, color: u8, raw_pixels: [u8], filters: [u8], plte: [u8], trns: [u8]) -> Vec<u8> {
+    let ch: u64 = match color {
+        0u8 => 1u64,
+        2u8 => 3u64,
+        3u8 => 1u64,
+        4u8 => 2u64,
+        _ => 4u64,
+    }
+    let rb = (w.to_u64() * ch * depth.to_u64() + 7u64) / 8u64
+    let bpp = (ch * depth.to_u64() + 7u64) / 8u64
+    let raw: Vec<u8> = Vec.filled(h.to_u64() * (rb + 1u64), 0u8)
+    for y in 0..h.to_u64() {
+        let f = filters[y % filters.len()]
+        let dst = y * (rb + 1u64)
+        raw[dst] = f
+        for i in 0..rb {
+            let x = raw_pixels[y * rb + i]
+            let a: i32 = if i >= bpp { raw_pixels[y * rb + i - bpp].to_i32() } else { 0i32 }
+            let b: i32 = if y > 0u64 { raw_pixels[(y - 1u64) * rb + i].to_i32() } else { 0i32 }
+            let c: i32 = if y > 0u64 && i >= bpp { raw_pixels[(y - 1u64) * rb + i - bpp].to_i32() } else { 0i32 }
+            let pred = w3_predict_ref(f, a, b, c)
+            raw[dst + 1u64 + i] = x.wrapping_sub(pred)
+        }
+    }
+    let bytes = start_png(PngHeader { w, h, depth, color })
+    if plte.len() > 0u64 { chunk(mut bytes, b"PLTE", plte) }
+    if trns.len() > 0u64 { chunk(mut bytes, b"tRNS", trns) }
+    let z = if raw.len() <= 65535u64 { zlib_stored(raw) } else { std.compress.deflate.deflate_zlib(raw) }
+    chunk(mut bytes, b"IDAT", z)
+    chunk(mut bytes, b"IEND", b"")
+    bytes
+}
+
+test "w3 filter_row_hint parity across widths, hints, and identical rows" {
+    let rng: std.rand.Rng = std.rand.seeded(0x1357_9bdfu64)
+    for w in 0..68u64 {
+        let row: Vec<u8> = Vec.filled(w * 4u64, 0u8)
+        let above: Vec<u8> = Vec.filled(w * 4u64, 0u8)
+        for i in 0..row.len() {
+            row[i] = (rng.next() >> 56u64).to_u8()
+            above[i] = (rng.next() >> 56u64).to_u8()
+        }
+        for mode in 0..2u64 {
+            let rgb = mode == 0u64
+            let stride = 1u64 + w * (if rgb { 3u64 } else { 4u64 })
+            let expected: Vec<u8> = Vec.filled(stride, 0xaau8)
+            let exp_f = w3_filter_ref(row, above, rgb, mut expected)
+            for hint in 0..6u8 {
+                let got: Vec<u8> = Vec.filled(stride, 0x55u8)
+                let got_f = image.png.filter_row_hint(row, above, rgb, hint, mut got)
+                assert got_f == exp_f
+                assert std.bytes.eq(got, expected)
+            }
+            // Identical row with non-zero bytes -> winner 2, all-zero payload.
+            let got_eq: Vec<u8> = Vec.filled(stride, 0x77u8)
+            let exp_eq: Vec<u8> = Vec.filled(stride, 0x00u8)
+            let f_eq_ref = w3_filter_ref(row, row, rgb, mut exp_eq)
+            let f_eq = image.png.filter_row_hint(row, row, rgb, 3u8, mut got_eq)
+            assert f_eq == f_eq_ref
+            assert std.bytes.eq(got_eq, exp_eq)
+            // All-zero row -> winner 0.
+            let zr: Vec<u8> = Vec.filled(w * 4u64, 0u8)
+            let got_z: Vec<u8> = Vec.filled(stride, 0x33u8)
+            let exp_z: Vec<u8> = Vec.filled(stride, 0x00u8)
+            let f_z_ref = w3_filter_ref(zr, zr, rgb, mut exp_z)
+            let f_z = image.png.filter_row_hint(zr, zr, rgb, 2u8, mut got_z)
+            assert f_z == f_z_ref
+            assert std.bytes.eq(got_z, exp_z)
+        }
+    }
+    // Scalar-tail mismatch after 32-byte identical prefix leaves `out` untouched.
+    let r: Vec<u8> = Vec.filled(40u64, 9u8)
+    let a: Vec<u8> = Vec.filled(40u64, 9u8)
+    r[36] = 10u8
+    let out: Vec<u8> = Vec.filled(41u64, 0xeeu8)
+    assert image.png.try_same_or_zero_row(r, a, false, mut out) == 255u8
+    for i in 0..out.len() { assert out[i] == 0xeeu8 }
+    // RGB mode ignores differing alpha lanes on identical rows.
+    let ra: Vec<u8> = Vec.filled(40u64, 7u8)
+    let aa: Vec<u8> = Vec.filled(40u64, 7u8)
+    ra[3] = 1u8; ra[39] = 2u8
+    let out_rgb: Vec<u8> = Vec.filled(31u64, 0xeeu8)
+    assert image.png.try_same_or_zero_row(ra, aa, true, mut out_rgb) == 2u8
+    assert out_rgb[0] == 2u8
+    for i in 1..out_rgb.len() { assert out_rgb[i] == 0u8 }
+}
+
+test "w3 decode wavefronts and filters parity for widths 1..67 and bpp 1..8" {
+    let rng: std.rand.Rng = std.rand.seeded(0x2468_ace1u64)
+    let patterns: [[u8; 4]; 7] = [
+        [0u8, 0u8, 0u8, 0u8],
+        [1u8, 1u8, 1u8, 1u8],
+        [2u8, 2u8, 2u8, 2u8],
+        [3u8, 3u8, 3u8, 3u8],
+        [4u8, 4u8, 4u8, 4u8],
+        [2u8, 4u8, 2u8, 4u8],
+        [1u8, 3u8, 4u8, 0u8],
+    ]
+    let widths: [u32; 14] = [1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 67]
+    for wi in 0..14u64 {
+        let w = widths[wi]
+        let h: u32 = if wi % 2u64 == 0u64 { 10u32 } else { 17u32 }
+        // RGB8 (bpp 3), RGBA8 (bpp 4), Gray8 (bpp 1), GA8 (bpp 2), RGBA16 (bpp 8), RGB16 (bpp 6)
+        let specs: [(u8, u8, u64); 6] = [
+            (8u8, 2u8, 3u64),
+            (8u8, 6u8, 4u64),
+            (8u8, 0u8, 1u64),
+            (8u8, 4u8, 2u64),
+            (16u8, 6u8, 8u64),
+            (16u8, 2u8, 6u64),
+        ]
+        for si in 0..6u64 {
+            let (depth, color, bpp) = specs[si]
+            let src: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * bpp, 0u8)
+            for i in 0..src.len() {
+                src[i] = (rng.next() >> 56u64).to_u8()
+            }
+            let pat = patterns[(wi + si) % 7u64]
+            let png = w3_build_png(w, h, depth, color, src, pat, b"", b"")
+            let img = image.decode(png, image.Caps.default())?
+            assert img.w == w && img.h == h
+            for p in 0..(w.to_u64() * h.to_u64()) {
+                let d = p * 4u64
+                if depth == 8u8 && color == 2u8 {
+                    assert img.pixels[d] == src[p * 3u64] && img.pixels[d + 1u64] == src[p * 3u64 + 1u64]
+                        && img.pixels[d + 2u64] == src[p * 3u64 + 2u64] && img.pixels[d + 3u64] == 255u8
+                } else if depth == 8u8 && color == 6u8 {
+                    assert img.pixels[d] == src[d] && img.pixels[d + 1u64] == src[d + 1u64]
+                        && img.pixels[d + 2u64] == src[d + 2u64] && img.pixels[d + 3u64] == src[d + 3u64]
+                } else if depth == 8u8 && color == 0u8 {
+                    let g = src[p]
+                    assert img.pixels[d] == g && img.pixels[d + 1u64] == g && img.pixels[d + 2u64] == g && img.pixels[d + 3u64] == 255u8
+                } else if depth == 8u8 && color == 4u8 {
+                    let g = src[p * 2u64]
+                    assert img.pixels[d] == g && img.pixels[d + 1u64] == g && img.pixels[d + 2u64] == g && img.pixels[d + 3u64] == src[p * 2u64 + 1u64]
+                } else if depth == 16u8 && color == 6u8 {
+                    assert img.pixels[d] == src[p * 8u64] && img.pixels[d + 1u64] == src[p * 8u64 + 2u64]
+                        && img.pixels[d + 2u64] == src[p * 8u64 + 4u64] && img.pixels[d + 3u64] == src[p * 8u64 + 6u64]
+                } else {
+                    assert img.pixels[d] == src[p * 6u64] && img.pixels[d + 1u64] == src[p * 6u64 + 2u64]
+                        && img.pixels[d + 2u64] == src[p * 6u64 + 4u64] && img.pixels[d + 3u64] == 255u8
+                }
+            }
+        }
+    }
+    // Verify Gray16 and GA16 SIMD paths and Pillow conversion on 33x9.
+    let g16: Vec<u8> = Vec.filled(33u64 * 9u64 * 2u64, 0u8)
+    for i in 0..(33u64 * 9u64) { g16[i * 2u64] = (i & 255u64).to_u8(); g16[i * 2u64 + 1u64] = ((i * 7u64) & 255u64).to_u8() }
+    let png_g16 = w3_build_png(33u32, 9u32, 16u8, 0u8, g16, b"\x04\x03", b"", b"")
+    let dec_lib = image.png_decode(png_g16, image.Caps.default(), .Libpng)?
+    assert dec_lib.pixels[0] == 0u8 && dec_lib.pixels[4] == 1u8
+    let dec_pil = image.png_decode(png_g16, image.Caps.default(), .Pillow)?
+    assert dec_pil.pixels[0] == 0u8 && dec_pil.pixels[4] == 255u8
+    let ga16: Vec<u8> = Vec.filled(33u64 * 9u64 * 4u64, 0u8)
+    for i in 0..(33u64 * 9u64) {
+        ga16[i * 4u64] = (i & 255u64).to_u8(); ga16[i * 4u64 + 1u64] = 0x55u8
+        ga16[i * 4u64 + 2u64] = (255u64 - (i & 255u64)).to_u8(); ga16[i * 4u64 + 3u64] = 0xaau8
+    }
+    let png_ga16 = w3_build_png(33u32, 9u32, 16u8, 4u8, ga16, b"\x03", b"", b"")
+    let dec_ga16 = image.decode(png_ga16, image.Caps.default())?
+    assert dec_ga16.pixels[12] == 3u8 && dec_ga16.pixels[15] == 252u8
+}
+
+test "w3 palette8 bounds, tRNS, full-256, and sub-byte depths" {
+    let sizes: [u64; 4] = [1u64, 17u64, 255u64, 256u64]
+    let widths: [u32; 5] = [1u32, 15u32, 32u32, 33u32, 67u32]
+    for si in 0..4u64 {
+        let plen = sizes[si]
+        let plte: Vec<u8> = Vec.filled(plen * 3u64, 0u8)
+        let trns: Vec<u8> = Vec.filled(std.num.min<u64>(plen, 5u64), 0u8)
+        for i in 0..plen {
+            plte[i * 3u64] = (i & 255u64).to_u8()
+            plte[i * 3u64 + 1u64] = ((i * 3u64) & 255u64).to_u8()
+            plte[i * 3u64 + 2u64] = ((i * 5u64) & 255u64).to_u8()
+            if i < trns.len() { trns[i] = (i * 40u64).to_u8() }
+        }
+        for wi in 0..5u64 {
+            let w = widths[wi]
+            let h: u32 = 9u32
+            let idx: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64(), 0u8)
+            for p in 0..idx.len() { idx[p] = ((p * 11u64) % plen).to_u8() }
+            let png = w3_build_png(w, h, 8u8, 3u8, idx, b"\x04", plte, trns)
+            let img = image.decode(png, image.Caps.default())?
+            for p in 0..idx.len() {
+                let k = idx[p].to_u64()
+                let ea: u8 = if k < trns.len() { trns[k] } else { 255u8 }
+                assert img.pixels[p * 4u64] == plte[k * 3u64]
+                assert img.pixels[p * 4u64 + 3u64] == ea
+            }
+            if plen < 256u64 {
+                let bad = idx.clone()
+                bad[bad.len() - 1u64] = plen.to_u8()
+                let bpng = w3_build_png(w, h, 8u8, 3u8, bad, b"\x00", plte, trns)
+                let recovered = image.decode(bpng, image.Caps.default())?
+                let last = recovered.pixels.len() - 4
+                assert std.bytes.eq(recovered.pixels[0..last], img.pixels[0..last])
+                assert std.bytes.eq(recovered.pixels[last..], b"\x00\x00\x00\xff")
+            }
+        }
+    }
+    // 1/2/4-bit grayscale decode parity.
+    let g1 = w3_build_png(9u32, 2u32, 1u8, 0u8, b"\xaa\x80\x55\x00", b"\x00\x02", b"", b"")
+    let d1 = image.decode(g1, image.Caps.default())?
+    assert d1.pixels[0] == 255u8 && d1.pixels[4] == 0u8 && d1.pixels[32] == 255u8
+    let g2 = w3_build_png(5u32, 2u32, 2u8, 0u8, b"\x1b\xc0\x00\x00", b"\x00\x01", b"", b"")
+    let d2 = image.decode(g2, image.Caps.default())?
+    assert d2.pixels[0] == 0u8 && d2.pixels[4] == 85u8 && d2.pixels[8] == 170u8 && d2.pixels[12] == 255u8
+    let g4 = w3_build_png(3u32, 2u32, 4u8, 0u8, b"\x0f\x80\x11\x10", b"\x00\x04", b"", b"")
+    let d4 = image.decode(g4, image.Caps.default())?
+    assert d4.pixels[0] == 0u8 && d4.pixels[4] == 255u8 && d4.pixels[8] == 136u8
+}
+
+test "w3 malformed inputs and direct-call bounds/overflow guards" {
+    // Encode/decode round-trip and corrupt CRC / Adler-32 / truncation / invalid filter.
+    let px: Vec<u8> = Vec.filled(67u64 * 11u64 * 4u64, 0u8)
+    let rng: std.rand.Rng = std.rand.seeded(0x9988_7766u64)
+    for i in 0..px.len() {
+        px[i] = if (i & 3u64) == 3u64 { 255u8 } else { (rng.next() >> 56u64).to_u8() }
+    }
+    let valid = image.png.encode(image.Image { w: 67u32, h: 11u32, pixels: px.clone() })?
+    let rt = image.decode(valid, image.Caps.default())?
+    assert std.bytes.eq(rt.pixels, px)
+    let bad_crc = valid.clone(); bad_crc[29] = bad_crc[29] ^ 1u8
+    assert (try image.decode(bad_crc, image.Caps.default())) is .Err(.Malformed)
+    let bad_adler = valid.clone()
+    let idat_end = bad_adler.len() - 16u64
+    assert std.bytes.eq(bad_adler.view_of()[37u64..41u64], b"IDAT")
+    bad_adler[idat_end - 1u64] = bad_adler[idat_end - 1u64] ^ 1u8
+    let adl_crc = std.hash.crc32(bad_adler.view_of()[37u64..idat_end])
+    std.bytes.store_u32_le_slice(mut bad_adler, idat_end, adl_crc.swap_bytes())
+    assert (try image.decode(bad_adler, image.Caps.default())) is .Err(.Malformed)
+    let trunc = valid.view_of()[0..valid.len() - 5u64]
+    assert (try image.decode(trunc, image.Caps.default())) is .Err(.Malformed)
+    let bad_w = w3_build_png(0u32, 1u32, 8u8, 6u8, b"", b"\x00", b"", b"")
+    assert (try image.decode(bad_w, image.Caps.default())) is .Err(_)
+
+    // Direct-call guards on all newly added bare `fn` helpers (must return cleanly without trapping).
+    let empty: Vec<u8> = []
+    let empty_dst: Vec<u8> = []
+    let small: Vec<u8> = Vec.filled(64u64, 0x11u8)
+    let small_dst: Vec<u8> = Vec.filled(64u64, 0x22u8)
+    let max_u64 = std.u64.MAX
+    assert image.load_px_word(empty, 0u64, 4u64) == 0u32
+    assert image.load_px_word(small, max_u64, 3u64) == 0u32
+    let _ = image.load_pair_u64_u8x16(empty, 0u64, 0u64)
+    let _ = image.load_pair_u64_u8x16(small, 60u64, max_u64)
+    image.store_pair_u64_u8x16(mut empty, 0u64, 0u64, std.simd.u8x16.splat(0u8))
+    image.store_pair_u64_u8x16(mut small, 60u64, max_u64, std.simd.u8x16.splat(0u8))
+    image.wave_scalar_span(mut empty, 0u64, 0u64, 0u64, 10u64, 1u64, 3u8)
+    image.wave_scalar_span(mut small, max_u64, 0u64, 0u64, 10u64, 0u64, 4u8)
+    image.png_wave4_rgba(mut empty, 0u64, 0u64, 32u64, 32u64, 3u8)
+    image.png_wave4_rgba(mut small, 50u64, 0u64, 32u64, 32u64, 3u8)
+    image.png_wave4_rgba(mut small, 0u64, 0u64, max_u64, 32u64, 4u8)
+    image.png_wave4_rgba(mut small, 0u64, 0u64, 32u64, 32u64, 5u8)
+    image.png_wave4_rgb(mut empty, 0u64, 0u64, 27u64, 27u64, 3u8)
+    image.png_wave4_rgb(mut small, 50u64, 0u64, 27u64, 27u64, 4u8)
+    image.png_wave4_rgb(mut small, 0u64, 0u64, max_u64, 27u64, 3u8)
+    image.png_wave8_bpp1(mut empty, 0u64, 0u64, 16u64, 16u64, 3u8)
+    image.png_wave8_bpp1(mut small, 60u64, 0u64, 16u64, 16u64, 4u8)
+    image.png_wave8_bpp1(mut small, 0u64, 0u64, max_u64, 16u64, 3u8)
+    image.png_wave2_bpp8(mut empty, 0u64, 0u64, 16u64, 16u64, 3u8)
+    image.png_wave2_bpp8(mut small, 60u64, 0u64, 16u64, 16u64, 4u8)
+    image.png_wave2_bpp8(mut small, 0u64, 0u64, max_u64, 16u64, 3u8)
+    image.png_paeth2(mut empty, 0u64, 0u64, 0u64, 16u64)
+    image.png_paeth2(mut small, max_u64, 0u64, 0u64, 16u64)
+    image.png_average2(mut empty, 0u64, 0u64, 0u64, 16u64)
+    image.png_average2(mut small, max_u64, 0u64, 0u64, 16u64)
+    image.png_paeth1(mut empty, 0u64, 0u64, 0u64, 16u64)
+    image.png_paeth1(mut small, max_u64, 0u64, 0u64, 16u64)
+    image.png_expand_rgb_rows_inplace(mut empty, 8u64, 1u64)
+    image.png_expand_rgb_rows_inplace(mut small, max_u64, 1u64)
+    image.png_expand_rgb_rows_inplace(mut small, 8u64, max_u64)
+    let pal256 = [0u32; 256]
+    let short_pal = [0u32; 4]
+    assert !image.png_emit_pal8_checked(empty, 0u64, pal256, 0u64, mut small, 0u64)
+    assert !image.png_emit_pal8_checked(empty, 0u64, short_pal, 4u64, mut small, 0u64)
+    assert !image.png_emit_pal8_checked(small, 64u64, pal256, 256u64, mut small_dst, 0u64)
+    assert !image.png_emit_pal8_checked(small, 1u64, pal256, 256u64, mut small_dst, max_u64)
+    // Filter helpers direct-call guards.
+    image.png.zero_bytes(mut empty, 0u64, 10u64)
+    image.png.zero_bytes(mut small, 60u64, 10u64)
+    image.png.zero_bytes(mut small, max_u64, 1u64)
+    image.png.store_rgb8_from_32(std.simd.u8x32.splat(0u8), std.simd.u8x32.splat(0u8), mut small, 50u64)
+    image.png.store_rgb8_from_32(std.simd.u8x32.splat(0u8), std.simd.u8x32.splat(0u8), mut empty, max_u64)
+    assert image.png.try_same_or_zero_row(empty, empty, false, mut small) == 255u8
+    let odd: Vec<u8> = Vec.filled(33u64, 0u8)
+    assert image.png.try_same_or_zero_row(odd, odd, true, mut small) == 255u8
+    assert image.png.filter_row_hint(small, small, false, 3u8, mut empty) == 0u8
+    let tiny: Vec<u8> = Vec.filled(2u64, 0x99u8)
+    assert image.png.filter_row_hint(small, small, false, 3u8, mut tiny) == 0u8
+    let tot = [0u32; 5]
+    let short16: Vec<u8> = Vec.filled(16u64, 0u8)
+    let short16_dst = short16.clone()
+    image.png.score_emit_rgba_sub(short16, short16, short16, short16, mut short16_dst, mut tot)
+    image.png.score_emit_rgba_up(empty, empty, empty, empty, mut empty_dst, mut tot)
+    image.png.score_emit_rgba_avg(empty, empty, empty, empty, mut empty_dst, mut tot)
+    image.png.score_emit_rgba_paeth(empty, empty, empty, empty, mut empty_dst, mut tot)
+    assert tot[0] == 0u32 && tot[1] == 0u32 && tot[2] == 0u32 && tot[3] == 0u32 && tot[4] == 0u32
+    let big8k: Vec<u8> = Vec.filled(8192u64, 0x7fu8)
+    let big8k_dst: Vec<u8> = Vec.filled(8192u64, 0xaau8)
+    image.png.score_emit_rgba_sub(big8k, big8k, big8k, big8k, mut big8k_dst, mut tot)
+    image.png.score_emit_rgba_up(big8k, big8k, big8k, big8k, mut big8k_dst, mut tot)
+    image.png.score_emit_rgba_avg(big8k, big8k, big8k, big8k, mut big8k_dst, mut tot)
+    image.png.score_emit_rgba_paeth(big8k, big8k, big8k, big8k, mut big8k_dst, mut tot)
+    assert tot[0] == 0u32 && tot[1] == 0u32 && tot[2] == 0u32 && tot[3] == 0u32 && tot[4] == 0u32
+    assert big8k_dst[0] == 0xaau8 && big8k_dst[8191] == 0xaau8
+    image.png.score_emit_rgb_sub(short16, short16, short16, short16, mut small, mut tot)
+    image.png.score_emit_rgb_up(empty, empty, empty, empty, mut empty_dst, mut tot)
+    image.png.score_emit_rgb_avg(small, small, small, small, mut short16, mut tot)
+    image.png.score_emit_rgb_paeth(small, small, small, small, mut short16, mut tot)
+    // Zlib SoA helpers direct-call guards.
+    let lens = [0u8; 257]
+    let base_s: Vec<u16> = Vec.filled(1024u64, 0u16)
+    let bits_s: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let vals_s: Vec<u32> = Vec.filled(4096u64, 0u32)
+    let short_u16: Vec<u16> = Vec.filled(8u64, 0u16)
+    assert !image.png.build_fast_tables_soa(mut short_u16, mut bits_s, mut vals_s, lens)
+    assert !image.png.build_fast_tables_soa(mut base_s, mut small, mut vals_s, lens)
+    assert !image.png.build_fast_tables_soa(mut base_s, mut bits_s, mut vals_s, lens)
+    lens[0] = 11u8
+    assert !image.png.build_fast_tables_soa(mut base_s, mut bits_s, mut vals_s, lens)
+    let la = [3u8; 257]; let lb = [3u8; 257]
+    assert image.png.lengths_eq257(la, lb)
+    lb[0] = 4u8; assert !image.png.lengths_eq257(la, lb); lb[0] = 3u8
+    lb[256] = 4u8; assert !image.png.lengths_eq257(la, lb)
+    let fb = image.png.FastBits { at: max_u64, buf: 0u64, cnt: 99u64 }
+    let pos_io: u64 = 0u64
+    assert !image.png.decode_lit_block_soa(empty, short_u16, bits_s, vals_s, mut small, mut fb, mut pos_io, 16u64)
+    assert !image.png.decode_lit_block_soa(empty, base_s, bits_s, vals_s, mut small, mut fb, mut pos_io, max_u64)
+    assert !image.png.decode_lit_block_soa(empty, base_s, bits_s, vals_s, mut small, mut fb, mut pos_io, 16u64)
+    let body15: Vec<u8> = Vec.filled(15u64, 0u8)
+    let out20: Vec<u8> = Vec.filled(20u64, 0u8)
+    let bits16: Vec<u8> = Vec.filled(4096u64, 16u8)
+    let bits15: Vec<u8> = Vec.filled(4096u64, 15u8)
+    let fb0 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 0u64 }
+    let pos0: u64 = 0u64
+    assert !image.png.decode_lit_block_soa(body15, base_s, bits_s, vals_s, mut out20, mut fb0, mut pos0, 16u64)
+    assert fb0.cnt <= 63u64 && pos0 == 0u64
+    let fb16 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 0u64 }
+    let pos16: u64 = 0u64
+    assert !image.png.decode_lit_block_soa(body15, base_s, bits16, vals_s, mut out20, mut fb16, mut pos16, 16u64)
+    assert fb16.cnt <= 63u64 && pos16 == 0u64
+    let fb15 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 0u64 }
+    let pos15: u64 = 0u64
+    assert !image.png.decode_lit_block_soa(body15, base_s, bits15, vals_s, mut out20, mut fb15, mut pos15, 16u64)
+    assert fb15.cnt <= 63u64 && pos15 == 0u64
+}
+
+test "w3 multi-block encode/decode photo and mid-ratio 0.70..0.90 parity" {
+    // 256x200 opaque RGB (153,800B > 2 * 65535B) with varied noise to hit 0.70..0.90 ratio and multi-block inflate.
+    let w: u32 = 256u32
+    let h: u32 = 200u32
+    let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    let rng: std.rand.Rng = std.rand.seeded(0x55aa_33ccu64)
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let p = (y * w.to_u64() + x) * 4u64
+            let n = (rng.next() >> 58u64).to_u8()
+            px[p] = ((x + y) & 255u64).to_u8().wrapping_add(n)
+            px[p + 1u64] = ((x * 2u64 + y) & 255u64).to_u8().wrapping_add(n ^ 0x15u8)
+            px[p + 2u64] = ((x + y * 3u64) & 255u64).to_u8().wrapping_add(n ^ 0x2au8)
+            px[p + 3u64] = 255u8
+        }
+    }
+    let png = image.png.encode(image.Image { w, h, pixels: px.clone() })?
+    let dec = image.decode(png, image.Caps.default())?
+    assert dec.w == w && dec.h == h && std.bytes.eq(dec.pixels, px)
+    // Exercise incremental Adler-32 check directly on the multi-block literal-only zlib stream.
+    let mb_end = png.len() - 16u64
+    assert std.bytes.eq(png.view_of()[37u64..41u64], b"IDAT")
+    assert png[41] == 0x78u8 && png[42] == 0x01u8
+    let z_ok = png.view_of()[41u64..mb_end]
+    let padded = z_ok.to_vec()
+    padded.push(0)
+    let padded_png = make_test_png(w, h, 8, 2, 0, b"", padded)
+    assert std.bytes.eq(image.decode(padded_png, image.Caps.default())?.pixels, px)
+    let png_bad_adl = png.clone()
+    png_bad_adl[mb_end - 1u64] = png_bad_adl[mb_end - 1u64] ^ 1u8
+    let mb_crc = std.hash.crc32(png_bad_adl.view_of()[37u64..mb_end])
+    std.bytes.store_u32_le_slice(mut png_bad_adl, mb_end, mb_crc.swap_bytes())
+    assert (try image.decode(png_bad_adl, image.Caps.default())) is .Err(.Malformed)
+    // Also exercise higher-noise translucent RGBA (hits pair16/pair32/dynamic paths).
+    let pxa = px.clone()
+    for i in 0..(w.to_u64() * h.to_u64()) {
+        pxa[i * 4u64 + 3u64] = (rng.next() >> 56u64).to_u8()
+    }
+    let pnga = image.png.encode(image.Image { w, h, pixels: pxa.clone() })?
+    let deca = image.decode(pnga, image.Caps.default())?
+    assert std.bytes.eq(deca.pixels, pxa)
+    // Flat UI-like image with many identical rows (hits try_same_or_zero_row).
+    let ui: Vec<u8> = Vec.filled(256u64 * 200u64 * 4u64, 0u8)
+    for y in 0..200u64 {
+        let val: u8 = if y < 60u64 { 0u8 } else if y < 140u64 { 42u8 } else { 200u8 }
+        for x in 0..256u64 {
+            let p = (y * 256u64 + x) * 4u64
+            ui[p] = val; ui[p + 1u64] = val; ui[p + 2u64] = val; ui[p + 3u64] = 255u8
+        }
+    }
+    let png_ui = image.png.encode(image.Image { w, h, pixels: ui.clone() })?
+    let dec_ui = image.decode(png_ui, image.Caps.default())?
+    assert std.bytes.eq(dec_ui.pixels, ui)
+}
+
+fn w4_put_bits(mut out: Vec<u8>, mut acc: u64, mut used: u64, val: u64, n: u64) {
+    acc |= val << used
+    used += n
+    while used >= 8u64 {
+        out.push((acc & 255u64).to_u8())
+        acc >>= 8u64
+        used -= 8u64
+    }
+}
+
+fn w4_build_codes(lengths: [u8; 320], off: u64, count: u64, mut codes: [u32; 320]) {
+    let counts = [0u32; 16]
+    for s in 0..count {
+        let w = lengths[off + s].to_u64()
+        if w != 0u64 && w <= 15u64 { counts[w] += 1u32 }
+    }
+    let next = [0u32; 16]
+    let code: u32 = 0u32
+    for w in 1..16u64 {
+        next[w] = code
+        code = (code + counts[w]) << 1u32
+    }
+    for s in 0..count {
+        let w = lengths[off + s].to_u64()
+        if w != 0u64 && w <= 15u64 {
+            codes[off + s] = std.compress.deflate.reverse_bits(next[w], w)
+            next[w] += 1u32
+        }
+    }
+}
+
+fn w4_make_soa_stream(lengths: [u8; 320], hlit: u64, hdist: u64, n_base: u64, sub_lit: u64, sub_lit2: u64) -> (Vec<u8>, Vec<u8>) {
+    let codes = [0u32; 320]
+    w4_build_codes(lengths, 0u64, hlit, mut codes)
+    w4_build_codes(lengths, hlit, hdist, mut codes)
+    let z: Vec<u8> = Vec.with_capacity_u8(2048u64)
+    z.push(0x78u8)
+    z.push(0x9cu8)
+    let acc: u64 = 0u64
+    let used: u64 = 0u64
+    // BFINAL=1, BTYPE=2 (dynamic Huffman), HCLEN=19 with cl_lengths[0..16]=4
+    w4_put_bits(mut z, mut acc, mut used, 5u64, 3u64)
+    w4_put_bits(mut z, mut acc, mut used, hlit - 257u64, 5u64)
+    w4_put_bits(mut z, mut acc, mut used, hdist - 1u64, 5u64)
+    w4_put_bits(mut z, mut acc, mut used, 15u64, 4u64)
+    for i in 0..19u64 {
+        w4_put_bits(mut z, mut acc, mut used, if i < 3u64 { 0u64 } else { 4u64 }, 3u64)
+    }
+    for s in 0..(hlit + hdist) {
+        let c = std.compress.deflate.reverse_bits(lengths[s].to_u32(), 4u64).to_u64()
+        w4_put_bits(mut z, mut acc, mut used, c, 4u64)
+    }
+    let raw: Vec<u8> = Vec.with_capacity_u8(512u64)
+    // 100 base literals (drives fast loop), then two subtable literals, then 3 matches
+    for i in 0..100u64 {
+        let s = i % n_base
+        w4_put_bits(mut z, mut acc, mut used, codes[s].to_u64(), lengths[s].to_u64())
+        raw.push(s.to_u8())
+    }
+    w4_put_bits(mut z, mut acc, mut used, codes[sub_lit].to_u64(), lengths[sub_lit].to_u64())
+    raw.push(sub_lit.to_u8())
+    w4_put_bits(mut z, mut acc, mut used, codes[sub_lit2].to_u64(), lengths[sub_lit2].to_u64())
+    raw.push(sub_lit2.to_u8())
+    // Match 257 (len 3), dist sym 0 (dist 1)
+    w4_put_bits(mut z, mut acc, mut used, codes[257].to_u64(), lengths[257].to_u64())
+    w4_put_bits(mut z, mut acc, mut used, codes[hlit].to_u64(), lengths[hlit].to_u64())
+    for _ in 0..3u64 { raw.push(raw[raw.len() - 1u64]) }
+    // Match 258 (len 4), dist sym 1 (dist 2)
+    w4_put_bits(mut z, mut acc, mut used, codes[258].to_u64(), lengths[258].to_u64())
+    w4_put_bits(mut z, mut acc, mut used, codes[hlit + 1u64].to_u64(), lengths[hlit + 1u64].to_u64())
+    for _ in 0..4u64 { raw.push(raw[raw.len() - 2u64]) }
+    // Match 265 (base 11, extra=1 -> len 12), dist sym 4 (base 5, extra=1 -> dist 6)
+    w4_put_bits(mut z, mut acc, mut used, codes[265].to_u64(), lengths[265].to_u64())
+    w4_put_bits(mut z, mut acc, mut used, 1u64, 1u64)
+    w4_put_bits(mut z, mut acc, mut used, codes[hlit + 4u64].to_u64(), lengths[hlit + 4u64].to_u64())
+    w4_put_bits(mut z, mut acc, mut used, 1u64, 1u64)
+    for _ in 0..12u64 { raw.push(raw[raw.len() - 6u64]) }
+    // 340 more literals to cross out_safe into tail decoder
+    for i in 0..340u64 {
+        let s = (i * 7u64 + 3u64) % n_base
+        w4_put_bits(mut z, mut acc, mut used, codes[s].to_u64(), lengths[s].to_u64())
+        raw.push(s.to_u8())
+    }
+    // Tail section: subtable literal, match 257 (len 3, dist 1), match 265 (len 11, dist 2), 4 literals, EOB 256
+    w4_put_bits(mut z, mut acc, mut used, codes[sub_lit].to_u64(), lengths[sub_lit].to_u64())
+    raw.push(sub_lit.to_u8())
+    w4_put_bits(mut z, mut acc, mut used, codes[257].to_u64(), lengths[257].to_u64())
+    w4_put_bits(mut z, mut acc, mut used, codes[hlit].to_u64(), lengths[hlit].to_u64())
+    for _ in 0..3u64 { raw.push(raw[raw.len() - 1u64]) }
+    w4_put_bits(mut z, mut acc, mut used, codes[265].to_u64(), lengths[265].to_u64())
+    w4_put_bits(mut z, mut acc, mut used, 0u64, 1u64)
+    w4_put_bits(mut z, mut acc, mut used, codes[hlit + 1u64].to_u64(), lengths[hlit + 1u64].to_u64())
+    for _ in 0..11u64 { raw.push(raw[raw.len() - 2u64]) }
+    for i in 0..4u64 {
+        w4_put_bits(mut z, mut acc, mut used, codes[i].to_u64(), lengths[i].to_u64())
+        raw.push(i.to_u8())
+    }
+    w4_put_bits(mut z, mut acc, mut used, codes[256].to_u64(), lengths[256].to_u64())
+    if used > 0u64 { z.push(acc.to_u8()) }
+    put_be32(mut z, std.compress.deflate.adler32(raw.view_of()))
+    (z, raw)
+}
+
+priv fn w4_assert_soa_boundaries(z: [u8], expected: [u8]) fails { std.compress.deflate.Error, image.Error } {
+    assert ((z[2] >> 1u8) & 3u8) == 2u8
+    let exp_len = expected.len()
+    let ref_dec = std.compress.deflate.inflate_zlib(z, std.compress.deflate.Options.default())?
+    assert std.bytes.eq(ref_dec, expected)
+    match image.png.try_soa_zlib_inflate_cap(z, exp_len, 64u64, exp_len) {
+        .Some(raw_dec) => {
+            assert raw_dec.len() == exp_len
+            assert std.bytes.eq(raw_dec, ref_dec)
+        }
+        .None => assert false
+    }
+    // expected - 1 and expected + 1 rejection
+    assert image.png.try_soa_zlib_inflate_cap(z, exp_len - 1u64, 64u64, exp_len) is .None
+    assert image.png.try_soa_zlib_inflate_cap(z, exp_len + 1u64, 64u64, exp_len + 1u64) is .None
+    // The fast path declines padded streams so the general inflater can verify the trailer.
+    let z_trail: Vec<u8> = Vec.with_capacity_u8(z.len() + 1u64)
+    z_trail.push_bytes(z)
+    z_trail.push(0u8)
+    assert image.png.try_soa_zlib_inflate_cap(z_trail.view_of(), exp_len, 64u64, exp_len) is .None
+    assert std.bytes.eq(image.png.inflate_rows(z_trail, exp_len, 64)?, expected)
+    // Extra zero byte inserted inside deflate body right before valid Adler-32 trailer
+    let z_pad: Vec<u8> = Vec.with_capacity_u8(z.len() + 1u64)
+    z_pad.push_bytes(z[0..z.len() - 4u64])
+    z_pad.push(0u8)
+    z_pad.push_bytes(z[z.len() - 4u64..z.len()])
+    assert image.png.try_soa_zlib_inflate_cap(z_pad.view_of(), exp_len, 64u64, exp_len) is .None
+    assert (try image.png.inflate_rows(z_pad, exp_len, 64)) is .Err(.Malformed)
+    // Flipped Adler-32 trailer rejection
+    let z_bad: Vec<u8> = Vec.with_capacity_u8(z.len())
+    z_bad.push_bytes(z)
+    z_bad[z_bad.len() - 1u64] = z_bad[z_bad.len() - 1u64] ^ 1u8
+    assert image.png.try_soa_zlib_inflate_cap(z_bad.view_of(), exp_len, 64u64, exp_len) is .None
+}
+
+test "w4 soa zlib tables and deflate helper guards plus positive controls" {
+    let max_u64: u64 = 0xffff_ffff_ffff_ffffu64
+    let sentinel: u8 = 0xa5u8
+    let empty_u8: Vec<u8> = []
+    let empty_u16: Vec<u16> = []
+    let empty_u32: Vec<u32> = []
+    // validate_dist_lengths guards and positive controls
+    let dl = [0u8; 32]
+    assert !image.png.validate_dist_lengths(dl, 0u64, 0u64)
+    assert !image.png.validate_dist_lengths(dl, 0u64, 31u64)
+    assert !image.png.validate_dist_lengths(dl, 33u64, 1u64)
+    assert !image.png.validate_dist_lengths(dl, 30u64, 3u64)
+    assert image.png.validate_dist_lengths(dl, 0u64, 1u64)
+    dl[0] = 1u8
+    assert image.png.validate_dist_lengths(dl, 0u64, 1u64)
+    dl[1] = 1u8
+    assert image.png.validate_dist_lengths(dl, 0u64, 2u64)
+    dl[2] = 1u8
+    assert !image.png.validate_dist_lengths(dl, 0u64, 3u64)
+    dl[2] = 0u8
+    dl[0] = 2u8
+    assert !image.png.validate_dist_lengths(dl, 0u64, 2u64)
+    dl[0] = 16u8
+    assert !image.png.validate_dist_lengths(dl, 0u64, 1u64)
+    // pack_gen_nonlit guards and positive controls
+    let gnl_bad = image.png.pack_gen_nonlit(286u64, 8u32)
+    assert image.png.pack_gen_nonlit(0u64, 8u32) == gnl_bad
+    assert image.png.pack_gen_nonlit(255u64, 8u32) == gnl_bad
+    assert image.png.pack_gen_nonlit(256u64, 16u32) == gnl_bad
+    assert image.png.pack_gen_nonlit(max_u64, 1u32) == gnl_bad
+    assert image.png.pack_gen_nonlit(256u64, 7u32) != gnl_bad
+    assert image.png.pack_gen_nonlit(257u64, 8u32) != gnl_bad
+    assert image.png.pack_gen_nonlit(285u64, 12u32) != gnl_bad
+    // double_soa_u32 / double_soa_u16 guards with sentinels + positive controls
+    let db: Vec<u8> = Vec.filled(130u64, sentinel)
+    let dv32: Vec<u32> = Vec.filled(130u64, 0x1234_5678u32)
+    let dv16: Vec<u16> = Vec.filled(130u64, 0x5a5au16)
+    image.png.double_soa_u32(mut db, mut dv32, 0u64)
+    image.png.double_soa_u32(mut db, mut dv32, 2049u64)
+    image.png.double_soa_u32(mut db, mut dv32, 66u64)
+    image.png.double_soa_u16(mut db, mut dv16, 0u64)
+    image.png.double_soa_u16(mut db, mut dv16, 4097u64)
+    image.png.double_soa_u16(mut db, mut dv16, 66u64)
+    assert db[0] == sentinel && db[129] == sentinel
+    assert dv32[0] == 0x1234_5678u32 && dv16[129] == 0x5a5au16
+    db[0] = 7u8; dv32[0] = 0x0041_01u32; dv16[0] = 0x0041u16
+    let sz: u64 = 1u64
+    while sz <= 64u64 {
+        image.png.double_soa_u32(mut db, mut dv32, sz)
+        sz <<= 1u64
+    }
+    assert db[0] == 7u8 && db[127] == 7u8 && db[128] == sentinel
+    assert dv32[0] == 0x0041_01u32 && dv32[127] == 0x0041_01u32 && dv32[128] == 0x1234_5678u32
+    let db16: Vec<u8> = Vec.filled(130u64, sentinel)
+    db16[0] = 9u8
+    sz = 1u64
+    while sz <= 64u64 {
+        image.png.double_soa_u16(mut db16, mut dv16, sz)
+        sz <<= 1u64
+    }
+    assert db16[0] == 9u8 && db16[127] == 9u8 && db16[128] == sentinel
+    assert dv16[0] == 0x0041u16 && dv16[127] == 0x0041u16 && dv16[128] == 0x5a5au16
+    // build_gen_soa12 & build_gen_soa13_mode guards + positive controls
+    let lens = [0u8; 320]
+    let bits: Vec<u8> = Vec.filled(8192u64, sentinel)
+    let vals12: Vec<u32> = Vec.filled(4096u64, 0xdead_beefu32)
+    let vals13: Vec<u16> = Vec.filled(8192u64, 0xbeefu16)
+    let sub: Vec<u32> = Vec.filled(2048u64, 0xfeed_faceu32)
+    let ev: Vec<u32> = Vec.filled(512u64, 0xcafe_babeu32)
+    assert image.png.build_gen_soa12(lens, 256u64, mut bits, mut vals12, mut sub) == 0u8
+    assert image.png.build_gen_soa12(lens, 289u64, mut bits, mut vals12, mut sub) == 0u8
+    assert image.png.build_gen_soa12(empty_u8, 257u64, mut bits, mut vals12, mut sub) == 0u8
+    assert image.png.build_gen_soa12(lens, 257u64, mut db, mut vals12, mut sub) == 0u8
+    assert image.png.build_gen_soa12(lens, 257u64, mut bits, mut empty_u32, mut sub) == 0u8
+    assert image.png.build_gen_soa12(lens, 257u64, mut bits, mut vals12, mut empty_u32) == 0u8
+    assert image.png.build_gen_soa12(lens, 257u64, mut bits, mut vals12, mut sub) == 0u8
+    assert image.png.build_gen_soa13_mode(lens, 256u64, true, mut bits, mut vals13, mut sub, mut ev) == 0u8
+    assert image.png.build_gen_soa13_mode(lens, 257u64, true, mut db, mut vals13, mut sub, mut ev) == 0u8
+    assert image.png.build_gen_soa13_mode(lens, 257u64, true, mut bits, mut empty_u16, mut sub, mut ev) == 0u8
+    assert image.png.build_gen_soa13_mode(lens, 257u64, true, mut bits, mut vals13, mut empty_u32, mut ev) == 0u8
+    assert image.png.build_gen_soa13_mode(lens, 257u64, true, mut bits, mut vals13, mut sub, mut empty_u32) == 0u8
+    assert bits[0] == sentinel && vals12[0] == 0xdead_beefu32 && vals13[0] == 0xbeefu16
+    // Valid literal-only min_len=4 tree (15 symbols of len 4 + EOB + 15 of len 5? 15/16 + 2/32 = 1)
+    for i in 0..15u64 { lens[i] = 4u8 }
+    lens[15] = 5u8
+    lens[256] = 5u8
+    assert image.png.build_gen_soa12(lens, 257u64, mut bits, mut vals12, mut sub) == 1u8
+    // 3-symbol triple of sym 0 (code 0000, repeated 3x = 0) must be packed with total width 12, count 3
+    assert bits[0] == 12u8 && (vals12[0] & 3u32) == 3u32
+    // build_gen_soa13_mode rejects min_len=4
+    assert image.png.build_gen_soa13_mode(lens, 257u64, true, mut bits, mut vals13, mut sub, mut ev) == 0u8
+    // Valid fixed Huffman (min_len=7, has matches -> mode 2)
+    let fix = [0u8; 320]
+    for i in 0..144u64 { fix[i] = 8u8 }
+    for i in 144..256u64 { fix[i] = 9u8 }
+    for i in 256..280u64 { fix[i] = 7u8 }
+    for i in 280..288u64 { fix[i] = 8u8 }
+    for i in 288..320u64 { fix[i] = 5u8 }
+    assert image.png.build_gen_soa12(fix, 288u64, mut bits, mut vals12, mut sub) == 2u8
+    assert image.png.build_gen_soa13_mode(fix, 288u64, true, mut bits, mut vals13, mut sub, mut ev) == 2u8
+    // Valid min_len=5 tree with 14-bit subtable: 31*2^-5 + 1*2^-6 + ... + 2*2^-14 = 1
+    let deep = [0u8; 320]
+    for i in 0..31u64 { deep[i] = 5u8 }
+    for w in 6..14u64 { deep[26u64 + w] = w.to_u8() }
+    deep[40] = 14u8
+    deep[256] = 14u8
+    assert image.png.build_gen_soa12(deep, 257u64, mut bits, mut vals12, mut sub) == 1u8
+    assert image.png.build_gen_soa13_mode(deep, 257u64, true, mut bits, mut vals13, mut sub, mut ev) == 1u8
+    // Pair of sym 0 (code 00000, repeated 2x = 0) -> width 10 with 0x40 pair tag
+    assert bits[0] == (0x40u8 | 10u8) && vals13[0] == 0u16
+    // read_dyn_lengths guards
+    let fb_bad = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 64u64 }
+    let tmp_l = [0u8; 320]
+    assert image.png.read_dyn_lengths(empty_u8, mut fb_bad, mut tmp_l) is .None
+    let fb_e = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 0u64 }
+    assert image.png.read_dyn_lengths(empty_u8, mut fb_e, mut tmp_l) is .None
+    // decode_gen_soa12* & decode_gen_soa13* adversarial & OOB guards with sentinel untouched
+    let body32: Vec<u8> = Vec.filled(32u64, 0u8)
+    let out32: Vec<u8> = Vec.filled(32u64, sentinel)
+    let dist: Vec<u32> = Vec.filled(2048u64, 0u32)
+    let dr = false
+    let pos: u64 = 0u64
+    let fbb = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 99u64 }
+    assert !image.png.decode_gen_soa12_run(body32, bits, vals12, 16u64, 16u64, mut fbb, mut pos, mut out32)
+    assert !image.png.decode_gen_soa13_run(body32, bits, vals13, 16u64, 16u64, mut fbb, mut pos, mut out32)
+    assert !image.png.decode_gen_soa12_run(body32, db, vals12, 16u64, 16u64, mut fb_e, mut pos, mut out32)
+    assert !image.png.decode_gen_soa13_run(body32, db, vals13, 16u64, 16u64, mut fb_e, mut pos, mut out32)
+    assert !image.png.decode_gen_soa12_run(empty_u8, bits, vals12, 0u64, 0u64, mut fb_e, mut pos, mut out32)
+    assert !image.png.decode_gen_soa13_run(empty_u8, bits, vals13, 0u64, 0u64, mut fb_e, mut pos, mut out32)
+    // Adversarial bits tables (0, 15 -> wsum=60>48, 0x4f -> wsum=60>52, 0x10, 0x80) stop cleanly with pos unchanged
+    let adv_tags: [u8; 5] = [0u8, 15u8, 0x4fu8, 0x10u8, 0x80u8]
+    for ti in 0..5u64 {
+        let ab: Vec<u8> = Vec.filled(8192u64, adv_tags[ti])
+        let f12 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 0u64 }
+        let p12: u64 = 0u64
+        let _ = image.png.decode_gen_soa12_run(body32, ab, vals12, 16u64, 16u64, mut f12, mut p12, mut out32)
+        assert p12 == 0u64 && f12.cnt <= 63u64
+        let f13 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 0u64 }
+        let p13: u64 = 0u64
+        let _ = image.png.decode_gen_soa13_run(body32, ab, vals13, 16u64, 16u64, mut f13, mut p13, mut out32)
+        assert p13 == 0u64 && f13.cnt <= 63u64
+    }
+    assert out32[0] == sentinel && out32[31] == sentinel
+    assert image.png.decode_gen_soa12_event(empty_u8, bits, vals12, sub, fix, 288u64, 32u64, mut dr, mut dist, 32768u64, 16u64, mut fb_e, mut pos, mut out32) == 3u8
+    assert image.png.decode_gen_soa13_event(empty_u8, bits, vals13, sub, ev, fix, 288u64, 32u64, mut dr, mut dist, 32768u64, 16u64, mut fb_e, mut pos, mut out32) == 3u8
+    assert image.png.decode_gen_soa12(body32, bits, vals12, sub, fix, 288u64, 32u64, mut dr, mut dist, 0u64, max_u64, mut fb_e, mut pos, mut out32) == 0u8
+    assert image.png.decode_gen_soa13(body32, bits, vals13, sub, ev, fix, 288u64, 32u64, mut dr, mut dist, 0u64, max_u64, mut fb_e, mut pos, mut out32) == 0u8
+    assert !image.png.decode_gen_soa12_tail(body32, db, vals12, sub, fix, 288u64, 32u64, mut dr, mut dist, 32768u64, 16u64, mut fb_e, mut pos, mut out32)
+    assert !image.png.decode_gen_soa13_tail(body32, db, vals13, sub, ev, fix, 288u64, 32u64, mut dr, mut dist, 32768u64, 16u64, mut fb_e, mut pos, mut out32)
+    let w_io: u64 = 0u64
+    let c_io: u64 = 0u64
+    assert !image.png.decode_gen_soa_match_fast(0u32, fix, 0u64, 1u64, mut dr, mut dist, 32768u64, 16u64, mut w_io, mut c_io, mut pos, mut out32)
+    assert !image.png.decode_gen_soa_match_fast(0u32, fix, 288u64, 33u64, mut dr, mut dist, 32768u64, 16u64, mut w_io, mut c_io, mut pos, mut out32)
+    assert !image.png.decode_gen_soa_match_tail(body32, 0u32, fix, 288u64, 0u64, mut dr, mut dist, 32768u64, 16u64, mut fb_e, mut pos, mut out32)
+    assert !image.png.decode_gen_soa_match_tail(body32, 0u32, fix, 288u64, 32u64, mut dr, mut empty_u32, 32768u64, 16u64, mut fb_e, mut pos, mut out32)
+    // try_soa_zlib_inflate_cap guards + positive control (valid + corrupted trailer)
+    assert image.png.try_soa_zlib_inflate_cap(empty_u8, 16u64, 8u64, 16u64) is .None
+    assert image.png.try_soa_zlib_inflate_cap(b"\x78\x9c\x03\x00\x00\x00", max_u64, 8u64, 16u64) is .None
+    assert image.png.try_soa_zlib_inflate_cap(b"\x78\x9c\x03\x00\x00\x00", 16u64, 0u64, 16u64) is .None
+    assert image.png.try_soa_zlib_inflate_cap(b"\x78\x00\x03\x00\x00\x00", 16u64, 8u64, 16u64) is .None
+    assert image.png.try_soa_zlib_inflate_cap(b"\x78\xbb\x03\x00\x00\x00", 16u64, 8u64, 16u64) is .None
+    // Negative sentinel direct-call tests for tail-helper b.cnt / width / extra-bit guards
+    let tail_out: Vec<u8> = Vec.filled(32u64, sentinel)
+    tail_out[0] = 0x11u8; tail_out[1] = 0x22u8; tail_out[2] = 0x33u8; tail_out[3] = 0x44u8
+    let bad_cnts: [u64; 3] = [64u64, 200u64, max_u64]
+    let valid_d: Vec<u32> = Vec.filled(2048u64, 0x0300u32)
+    valid_d[0] = (1u32 << 14u32) | 0x0100u32 | 1u32
+    let e_ok: u32 = (3u32 << 14u32) | 0x0100u32 | 1u32
+    for ci in 0..3u64 {
+        let fbc = image.png.FastBits { at: 0u64, buf: 0u64, cnt: bad_cnts[ci] }
+        let p_c: u64 = 4u64
+        let dr_c = true
+        assert !image.png.decode_gen_soa_match_tail(body32, e_ok, fix, 288u64, 32u64, mut dr_c, mut valid_d, 32768u64, 16u64, mut fbc, mut p_c, mut tail_out)
+        assert p_c == 4u64 && tail_out[4] == sentinel
+        let fbc12 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: bad_cnts[ci] }
+        assert !image.png.decode_gen_soa12_tail(body32, bits, vals12, sub, lens, 257u64, 1u64, mut dr_c, mut valid_d, 32768u64, 16u64, mut fbc12, mut p_c, mut tail_out)
+        let fbc13 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: bad_cnts[ci] }
+        assert !image.png.decode_gen_soa13_tail(body32, bits, vals13, sub, ev, deep, 257u64, 1u64, mut dr_c, mut valid_d, 32768u64, 16u64, mut fbc13, mut p_c, mut tail_out)
+    }
+    // Forged lengths[sym] > 12 (soa12) / > 13 (soa13) / 200 with b.cnt = 63
+    let bad_l12 = lens
+    let bad_l13 = deep
+    let b12_lit: Vec<u8> = Vec.filled(4096u64, 4u8)
+    let v12_lit: Vec<u32> = Vec.filled(4096u64, (5u32 << 8u32) | 0x40u32 | 4u32)
+    let b13_lit: Vec<u8> = Vec.filled(8192u64, 5u8)
+    let v13_lit: Vec<u16> = Vec.filled(8192u64, 5u16)
+    let bad_ws12: [u8; 2] = [13u8, 200u8]
+    for wi in 0..2u64 {
+        bad_l12[5] = bad_ws12[wi]
+        let fb63 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 63u64 }
+        let p_w: u64 = 4u64
+        let dr_w = true
+        assert !image.png.decode_gen_soa12_tail(empty_u8, b12_lit, v12_lit, sub, bad_l12, 257u64, 1u64, mut dr_w, mut valid_d, 32768u64, 16u64, mut fb63, mut p_w, mut tail_out)
+        assert p_w == 4u64 && tail_out[4] == sentinel
+    }
+    let bad_ws13: [u8; 2] = [14u8, 200u8]
+    for wi in 0..2u64 {
+        bad_l13[5] = bad_ws13[wi]
+        let fb63 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 63u64 }
+        let p_w: u64 = 4u64
+        let dr_w = true
+        assert !image.png.decode_gen_soa13_tail(empty_u8, b13_lit, v13_lit, sub, ev, bad_l13, 257u64, 1u64, mut dr_w, mut valid_d, 32768u64, 16u64, mut fb63, mut p_w, mut tail_out)
+        assert p_w == 4u64 && tail_out[4] == sentinel
+    }
+    // Forged zero-length match spin attempt with b.cnt = max_u64 terminates immediately
+    let b_spin: Vec<u8> = Vec.filled(8192u64, 0x80u8)
+    let v_spin12: Vec<u32> = Vec.filled(4096u64, 0x0100u32 | 1u32)
+    let v_spin13: Vec<u16> = Vec.filled(8192u64, 0u16)
+    let ev_spin: Vec<u32> = Vec.filled(512u64, 0x0100u32 | 1u32)
+    let fb_spin = image.png.FastBits { at: 0u64, buf: 0u64, cnt: max_u64 }
+    let p_sp: u64 = 4u64
+    let dr_sp = true
+    assert !image.png.decode_gen_soa12_tail(empty_u8, b_spin, v_spin12, sub, fix, 288u64, 32u64, mut dr_sp, mut valid_d, 32768u64, 16u64, mut fb_spin, mut p_sp, mut tail_out)
+    assert !image.png.decode_gen_soa13_tail(empty_u8, b_spin, v_spin13, sub, ev_spin, fix, 288u64, 32u64, mut dr_sp, mut valid_d, 32768u64, 16u64, mut fb_spin, mut p_sp, mut tail_out)
+    // Forged lex=6, dex=14, dsw=6, drw=11 in decode_gen_soa_match_tail
+    let e_lex6: u32 = (3u32 << 14u32) | (6u32 << 10u32) | 0x0100u32 | 1u32
+    let fb20 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 20u64 }
+    let p_m: u64 = 4u64
+    let dr_m = true
+    assert !image.png.decode_gen_soa_match_tail(empty_u8, e_lex6, fix, 288u64, 32u64, mut dr_m, mut valid_d, 32768u64, 16u64, mut fb20, mut p_m, mut tail_out)
+    let d_dex14: Vec<u32> = Vec.filled(2048u64, (1u32 << 14u32) | (14u32 << 10u32) | 0x0100u32 | 1u32)
+    fb20 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 20u64 }
+    assert !image.png.decode_gen_soa_match_tail(empty_u8, e_ok, fix, 288u64, 32u64, mut dr_m, mut d_dex14, 32768u64, 16u64, mut fb20, mut p_m, mut tail_out)
+    let d_dsw6: Vec<u32> = Vec.filled(2048u64, 0x0300u32)
+    d_dsw6[0] = (1024u32 << 14u32) | 0x0200u32
+    d_dsw6[1024] = (1u32 << 14u32) | 0x0100u32 | 6u32
+    fb20 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 20u64 }
+    assert !image.png.decode_gen_soa_match_tail(empty_u8, e_ok, fix, 288u64, 32u64, mut dr_m, mut d_dsw6, 32768u64, 16u64, mut fb20, mut p_m, mut tail_out)
+    let d_drw11: Vec<u32> = Vec.filled(2048u64, (1u32 << 14u32) | 0x0100u32 | 11u32)
+    fb20 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 20u64 }
+    assert !image.png.decode_gen_soa_match_tail(empty_u8, e_ok, fix, 288u64, 32u64, mut dr_m, mut d_drw11, 32768u64, 16u64, mut fb20, mut p_m, mut tail_out)
+    assert p_m == 4u64 && tail_out[4] == sentinel && tail_out[31] == sentinel
+    // Direct-call decode_gen_soa12_event / 13_event with cnow < 12 / 13 delegates to tail (3u8)
+    let big_out: Vec<u8> = Vec.filled(512u64, sentinel)
+    let fb5 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 5u64 }
+    let p_ev: u64 = 0u64
+    assert image.png.decode_gen_soa12_event(body32, b_spin, v_spin12, sub, fix, 288u64, 32u64, mut dr_m, mut valid_d, 32768u64, 400u64, mut fb5, mut p_ev, mut big_out) == 3u8
+    fb5 = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 5u64 }
+    assert image.png.decode_gen_soa13_event(body32, b_spin, v_spin13, sub, ev_spin, fix, 288u64, 32u64, mut dr_m, mut valid_d, 32768u64, 400u64, mut fb5, mut p_ev, mut big_out) == 3u8
+    assert p_ev == 0u64 && big_out[0] == sentinel
+    // Direct-call positive controls for decode_gen_soa_match_fast and decode_gen_soa_match_tail
+    let dl_pair = [0u8; 320]
+    dl_pair[256] = 1u8; dl_pair[257] = 1u8; dl_pair[258] = 1u8
+    let md: Vec<u32> = Vec.filled(2048u64, 0u32)
+    let mdr = false
+    let mw: u64 = 1u64
+    let mc: u64 = 1u64
+    let mp: u64 = 4u64
+    let mout: Vec<u8> = Vec.filled(32u64, sentinel)
+    mout[0] = 0x11u8; mout[1] = 0x22u8; mout[2] = 0x33u8; mout[3] = 0x44u8
+    assert image.png.decode_gen_soa_match_fast((3u32 << 14u32) | 0x0100u32 | 1u32, dl_pair, 257u64, 2u64, mut mdr, mut md, 32768u64, 8u64, mut mw, mut mc, mut mp, mut mout)
+    assert mdr && mp == 7u64 && mc == 0u64 && mout[4] == 0x33u8 && mout[5] == 0x44u8 && mout[6] == 0x33u8 && mout[7] == sentinel
+    // Negative sentinel direct-call tests for decode_gen_soa_match_fast cnow_io > 63
+    let bad_mc: [u64; 2] = [64u64, std.u64.MAX]
+    for ci in 0..2u64 {
+        let mc_bad: u64 = bad_mc[ci]
+        let mw_bad: u64 = 1u64
+        let mp_bad: u64 = 4u64
+        let mdr_bad = true
+        let mout_bad: Vec<u8> = Vec.filled(32u64, sentinel)
+        mout_bad[0] = 0x11u8; mout_bad[1] = 0x22u8; mout_bad[2] = 0x33u8; mout_bad[3] = 0x44u8
+        assert !image.png.decode_gen_soa_match_fast((3u32 << 14u32) | 0x0100u32 | 1u32, dl_pair, 257u64, 2u64, mut mdr_bad, mut md, 32768u64, 8u64, mut mw_bad, mut mc_bad, mut mp_bad, mut mout_bad)
+        assert mp_bad == 4u64 && mc_bad == bad_mc[ci] && mw_bad == 1u64 && mout_bad[4] == sentinel
+    }
+    let mdr_t = false
+    let mfb_t = image.png.FastBits { at: 0u64, buf: 1u64, cnt: 1u64 }
+    let mp_t: u64 = 4u64
+    let mout_t: Vec<u8> = Vec.filled(32u64, sentinel)
+    mout_t[0] = 0x11u8; mout_t[1] = 0x22u8; mout_t[2] = 0x33u8; mout_t[3] = 0x44u8
+    assert image.png.decode_gen_soa_match_tail(empty_u8, (4u32 << 14u32) | 0x0100u32 | 1u32, dl_pair, 257u64, 2u64, mut mdr_t, mut md, 32768u64, 8u64, mut mfb_t, mut mp_t, mut mout_t)
+    assert mdr_t && mp_t == 8u64 && mfb_t.cnt == 0u64 && mout_t[4] == 0x33u8 && mout_t[5] == 0x44u8 && mout_t[6] == 0x33u8 && mout_t[7] == 0x44u8 && mout_t[8] == sentinel
+    // Dynamic Huffman stream exercising min_len=4 (soa12), subtables, inline+subtable matches, and tail
+    let l12 = [0u8; 320]
+    for i in 0..15u64 { l12[i] = 4u8 }
+    l12[15] = 5u8; l12[16] = 6u8; l12[17] = 7u8; l12[18] = 8u8; l12[19] = 9u8
+    l12[20] = 11u8; l12[21] = 12u8; l12[22] = 13u8; l12[23] = 14u8; l12[24] = 15u8; l12[25] = 15u8
+    l12[256] = 13u8; l12[257] = 11u8; l12[258] = 12u8; l12[265] = 13u8
+    l12[266] = 1u8; l12[267] = 2u8; l12[270] = 2u8
+    let (z12, raw12) = w4_make_soa_stream(l12, 266u64, 5u64, 15u64, 22u64, 23u64)
+    w4_assert_soa_boundaries(z12.view_of(), raw12.view_of())?
+    // Direct-call min_cap and expected bounds on valid z12 fixture (expected=480)
+    assert raw12.len() == 480u64
+    assert image.png.try_soa_zlib_inflate_cap(z12.view_of(), 480u64, 64u64, std.u64.MAX) is .None
+    assert image.png.try_soa_zlib_inflate_cap(z12.view_of(), 480u64, 64u64, 1u64 << 48u64) is .None
+    assert image.png.try_soa_zlib_inflate_cap(z12.view_of(), 480u64, 64u64, 1u64 << 32u64) is .None
+    assert image.png.try_soa_zlib_inflate_cap(z12.view_of(), 480u64, 64u64, 4817u64) is .None
+    assert image.png.try_soa_zlib_inflate_cap(z12.view_of(), image.MAX_RASTER_PIXELS * 4u64 + 1u64, 64u64, 0u64) is .None
+    match image.png.try_soa_zlib_inflate_cap(z12.view_of(), 480u64, 64u64, 0u64) {
+        .Some(dec0) => assert dec0.len() == 480u64 && std.bytes.eq(dec0, raw12)
+        .None => assert false
+    }
+    match image.png.try_soa_zlib_inflate_cap(z12.view_of(), 480u64, 64u64, 1024u64) {
+        .Some(dec_cap) => assert dec_cap.len() == 480u64 && std.bytes.eq(dec_cap, raw12)
+        .None => assert false
+    }
+    match image.png.try_soa_zlib_inflate_cap(z12.view_of(), 480u64, 64u64, 4816u64) {
+        .Some(dec_lim) => assert dec_lim.len() == 480u64 && std.bytes.eq(dec_lim, raw12)
+        .None => assert false
+    }
+    // Direct-call positive controls: read_dyn_lengths + decode_gen_soa12{,_run,_event,_tail}
+    let body12 = z12.view_of()[2u64..z12.len() - 4u64]
+    let fb12 = image.png.FastBits { at: 1u64, buf: (body12[0] >> 3u8).to_u64(), cnt: 5u64 }
+    let parsed12 = [0u8; 320]
+    match image.png.read_dyn_lengths(body12, mut fb12, mut parsed12) {
+        .Some((hl, hd, lm)) => assert hl == 266u64 && hd == 5u64 && lm == 32736u32
+        .None => assert false
+    }
+    for s in 0..271u64 { assert parsed12[s] == l12[s] }
+    assert image.png.build_gen_soa12(parsed12, 266u64, mut bits, mut vals12, mut sub) == 2u8
+    let out12: Vec<u8> = Vec.filled(raw12.len() + 32u64, sentinel)
+    let p12: u64 = 0u64
+    let dr12 = false
+    let d12: Vec<u32> = Vec.filled(2048u64, 0u32)
+    assert image.png.decode_gen_soa12_run(body12, bits, vals12, body12.len() - 16u64, raw12.len() - 288u64, mut fb12, mut p12, mut out12)
+    assert p12 > 0u64 && p12 <= 100u64
+    assert image.png.decode_gen_soa12_event(body12, bits, vals12, sub, parsed12, 266u64, 5u64, mut dr12, mut d12, 32768u64, raw12.len(), mut fb12, mut p12, mut out12) == 0u8
+    assert p12 == 101u64 && out12[100] == 22u8
+    assert image.png.decode_gen_soa12_event(body12, bits, vals12, sub, parsed12, 266u64, 5u64, mut dr12, mut d12, 32768u64, raw12.len(), mut fb12, mut p12, mut out12) == 0u8
+    assert p12 == 102u64 && out12[101] == 23u8
+    assert image.png.decode_gen_soa12_event(body12, bits, vals12, sub, parsed12, 266u64, 5u64, mut dr12, mut d12, 32768u64, raw12.len(), mut fb12, mut p12, mut out12) == 0u8
+    assert dr12 && p12 == 105u64
+    assert image.png.decode_gen_soa12(body12, bits, vals12, sub, parsed12, 266u64, 5u64, mut dr12, mut d12, 32768u64, raw12.len(), mut fb12, mut p12, mut out12) == 0u8
+    assert image.png.decode_gen_soa12_tail(body12, bits, vals12, sub, parsed12, 266u64, 5u64, mut dr12, mut d12, 32768u64, raw12.len(), mut fb12, mut p12, mut out12)
+    assert p12 == raw12.len() && std.bytes.eq(out12.view_of()[0..raw12.len()], raw12.view_of()) && out12[raw12.len()] == sentinel
+    // Dynamic Huffman stream exercising min_len=5 (soa13), subtables, inline+subtable matches, and tail
+    let l13 = [0u8; 320]
+    for i in 0..31u64 { l13[i] = 5u8 }
+    l13[31] = 6u8; l13[32] = 7u8; l13[33] = 8u8; l13[34] = 9u8; l13[35] = 10u8
+    l13[36] = 13u8; l13[37] = 14u8; l13[38] = 15u8; l13[39] = 15u8
+    l13[256] = 14u8; l13[257] = 11u8; l13[265] = 13u8; l13[258] = 14u8
+    l13[266] = 1u8; l13[267] = 2u8; l13[270] = 2u8
+    let (z13, raw13) = w4_make_soa_stream(l13, 266u64, 5u64, 31u64, 37u64, 38u64)
+    w4_assert_soa_boundaries(z13.view_of(), raw13.view_of())?
+    // Direct-call positive controls: read_dyn_lengths + decode_gen_soa13{,_run,_event,_tail}
+    let body13 = z13.view_of()[2u64..z13.len() - 4u64]
+    let fb13 = image.png.FastBits { at: 1u64, buf: (body13[0] >> 3u8).to_u64(), cnt: 5u64 }
+    let parsed13 = [0u8; 320]
+    match image.png.read_dyn_lengths(body13, mut fb13, mut parsed13) {
+        .Some((hl, hd, lm)) => assert hl == 266u64 && hd == 5u64 && lm == 32744u32
+        .None => assert false
+    }
+    for s in 0..271u64 { assert parsed13[s] == l13[s] }
+    assert image.png.build_gen_soa13_mode(parsed13, 266u64, true, mut bits, mut vals13, mut sub, mut ev) == 2u8
+    let out13: Vec<u8> = Vec.filled(raw13.len() + 32u64, sentinel)
+    let p13: u64 = 0u64
+    let dr13 = false
+    let d13: Vec<u32> = Vec.filled(2048u64, 0u32)
+    assert image.png.decode_gen_soa13_run(body13, bits, vals13, body13.len() - 16u64, raw13.len() - 288u64, mut fb13, mut p13, mut out13)
+    assert p13 > 0u64 && p13 <= 100u64
+    assert image.png.decode_gen_soa13_event(body13, bits, vals13, sub, ev, parsed13, 266u64, 5u64, mut dr13, mut d13, 32768u64, raw13.len(), mut fb13, mut p13, mut out13) == 0u8
+    assert p13 == 101u64 && out13[100] == 37u8
+    assert image.png.decode_gen_soa13_event(body13, bits, vals13, sub, ev, parsed13, 266u64, 5u64, mut dr13, mut d13, 32768u64, raw13.len(), mut fb13, mut p13, mut out13) == 0u8
+    assert p13 == 102u64 && out13[101] == 38u8
+    assert image.png.decode_gen_soa13_event(body13, bits, vals13, sub, ev, parsed13, 266u64, 5u64, mut dr13, mut d13, 32768u64, raw13.len(), mut fb13, mut p13, mut out13) == 0u8
+    assert dr13 && p13 == 105u64
+    assert image.png.decode_gen_soa13(body13, bits, vals13, sub, ev, parsed13, 266u64, 5u64, mut dr13, mut d13, 32768u64, raw13.len(), mut fb13, mut p13, mut out13) == 0u8
+    assert image.png.decode_gen_soa13_tail(body13, bits, vals13, sub, ev, parsed13, 266u64, 5u64, mut dr13, mut d13, 32768u64, raw13.len(), mut fb13, mut p13, mut out13)
+    assert p13 == raw13.len() && std.bytes.eq(out13.view_of()[0..raw13.len()], raw13.view_of()) && out13[raw13.len()] == sentinel
+    // Encode skewed literal-dominant 128x128 RGB PNGs via image.png.encode (unconditional btype=2 + try_soa_zlib_inflate_cap)
+    let np: Vec<u8> = Vec.filled(128u64 * 128u64 * 4u64, 255u8)
+    let rng: std.rand.Rng = std.rand.seeded(0x1357_9bdfu64)
+    for i in 0..np.len() {
+        if (i & 3u64) != 3u64 {
+            let a = (rng.next() >> 56u64) & 31u64
+            let b = (rng.next() >> 56u64) & 31u64
+            np[i] = (96u64 + a + b).to_u8()
+        }
+    }
+    let enc_png = image.png.encode(image.Image { w: 128u32, h: 128u32, pixels: np.clone() })?
+    assert std.bytes.eq(enc_png.view_of()[37u64..41u64], b"IDAT")
+    let idat_len = std.bytes.load_u32_le(enc_png, 33u64).swap_bytes().to_u64()
+    assert idat_len > 6u64 && 41u64 + idat_len <= enc_png.len()
+    let zbuf = enc_png.view_of()[41u64..41u64 + idat_len]
+    assert ((zbuf[2] >> 1u8) & 3u8) == 2u8
+    let exp_raw = (128u64 * 3u64 + 1u64) * 128u64
+    let ref_png_raw = std.compress.deflate.inflate_zlib(zbuf, std.compress.deflate.Options.default())?
+    assert ref_png_raw.len() == exp_raw
+    w4_assert_soa_boundaries(zbuf, ref_png_raw.view_of())?
+}
+
+test "w4 filter try_same_row_tag sum_u16x16 paeth32 and wave8 guards plus parity" {
+    let max_u64: u64 = 0xffff_ffff_ffff_ffffu64
+    let sentinel: u8 = 0x6bu8
+    // sum_u16x16 exact sums
+    assert image.png.sum_u16x16(std.simd.u16x16.splat(0u16)) == 0u32
+    assert image.png.sum_u16x16(std.simd.u16x16.splat(65535u16)) == 65535u32 * 16u32
+    let ramp = std.simd.u16x16.from_array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+    assert image.png.sum_u16x16(ramp) == 136u32
+    // try_same_row_tag guards & positive controls across sizes 32, 128, 160, 164
+    let short28: Vec<u8> = Vec.filled(28u64, 0u8)
+    let odd34: Vec<u8> = Vec.filled(34u64, 0u8)
+    assert image.png.try_same_row_tag(short28, short28, false) == 255u8
+    assert image.png.try_same_row_tag(odd34, odd34, true) == 255u8
+    let sizes: [u64; 4] = [32u64, 128u64, 160u64, 164u64]
+    for si in 0..4u64 {
+        let n = sizes[si]
+        let a: Vec<u8> = Vec.filled(n, 0u8)
+        let b: Vec<u8> = Vec.filled(n, 0u8)
+        assert image.png.try_same_row_tag(a, short28, false) == 255u8
+        assert image.png.try_same_row_tag(a, b, false) == 0u8
+        assert image.png.try_same_row_tag(a, b, true) == 0u8
+        // Alpha-only difference ignored in rgb=true, rejected in rgb=false
+        a[n - 1u64] = 200u8
+        b[n - 1u64] = 100u8
+        assert image.png.try_same_row_tag(a, b, true) == 0u8
+        assert image.png.try_same_row_tag(a, b, false) == 255u8
+        // Nonzero matching RGB returns 2
+        a[n - 4u64] = 17u8; b[n - 4u64] = 17u8
+        assert image.png.try_same_row_tag(a, b, true) == 2u8
+        b[n - 1u64] = 200u8
+        assert image.png.try_same_row_tag(a, b, false) == 2u8
+        // Single channel mismatch in tail returns 255
+        b[n - 3u64] = 1u8
+        assert image.png.try_same_row_tag(a, b, true) == 255u8
+        assert image.png.try_same_row_tag(a, b, false) == 255u8
+        // Positive controls for try_same_or_zero_row (0/2 zeroing + trailing sentinel) + undersized/mismatch guards
+        let z0: Vec<u8> = Vec.filled(n, 0u8)
+        let z1: Vec<u8> = Vec.filled(n, 0u8)
+        let out_small: Vec<u8> = Vec.filled(n, sentinel)
+        assert image.png.try_same_or_zero_row(z0, z1, false, mut out_small) == 255u8
+        assert out_small[0] == sentinel && out_small[n - 1u64] == sentinel
+        let out_f: Vec<u8> = Vec.filled(n + 2u64, sentinel)
+        assert image.png.try_same_or_zero_row(z0, z1, false, mut out_f) == 0u8
+        assert out_f[0] == 0u8 && out_f[1u64 + n] == sentinel
+        for k in 1u64..(1u64 + n) { assert out_f[k] == 0u8 }
+        for k in 0..out_f.len() { out_f[k] = sentinel }
+        assert image.png.try_same_or_zero_row(a, a, false, mut out_f) == 2u8
+        assert out_f[0] == 2u8 && out_f[1u64 + n] == sentinel
+        for k in 1u64..(1u64 + n) { assert out_f[k] == 0u8 }
+        let payload = (n >> 2u64) * 3u64
+        z0[n - 1u64] = 200u8; z1[n - 1u64] = 100u8
+        let out_r: Vec<u8> = Vec.filled(payload + 2u64, sentinel)
+        assert image.png.try_same_or_zero_row(z0, z1, true, mut out_r) == 0u8
+        assert out_r[0] == 0u8 && out_r[1u64 + payload] == sentinel
+        for k in 1u64..(1u64 + payload) { assert out_r[k] == 0u8 }
+        for k in 0..out_r.len() { out_r[k] = sentinel }
+        let a_rgb = a.clone()
+        a_rgb[n - 1u64] = 77u8
+        assert image.png.try_same_or_zero_row(a, a_rgb, true, mut out_r) == 2u8
+        assert out_r[0] == 2u8 && out_r[1u64 + payload] == sentinel
+        for k in 1u64..(1u64 + payload) { assert out_r[k] == 0u8 }
+        for k in 0..out_f.len() { out_f[k] = sentinel }
+        assert image.png.try_same_or_zero_row(a, b, false, mut out_f) == 255u8
+        assert out_f[0] == sentinel && out_f[1u64 + n] == sentinel
+    }
+    // paeth32 spot check against known values
+    let p_out = image.png.paeth32(
+        std.simd.u8x32.splat(10u8),
+        std.simd.u8x32.splat(20u8),
+        std.simd.u8x32.splat(10u8),
+    ).to_array()
+    assert p_out[0] == 20u8 && p_out[31] == 20u8
+    // wave_scalar_span_cold, wave_scalar_up_or_paeth, store_pair16, store_pair12, png_wave8_* sentinel guards
+    let guard_buf: Vec<u8> = Vec.filled(64u64, sentinel)
+    let empty_buf: Vec<u8> = []
+    let z32 = std.simd.u8x32.splat(0x11u8)
+    image.wave_scalar_span_cold(mut empty_buf, 0u64, 0u64, 0u64, 4u64, 1u64, 4u8)
+    image.wave_scalar_span_cold(mut guard_buf, max_u64, 0u64, 0u64, 4u64, 1u64, 4u8)
+    image.wave_scalar_up_or_paeth(mut empty_buf, 0u64, 0u64, 0u64, 4u64, 2u64, false)
+    image.wave_scalar_up_or_paeth(mut guard_buf, 0u64, max_u64, 0u64, 4u64, 0u64, true)
+    image.store_pair16(mut guard_buf, 49u64, 0u64, z32)
+    image.store_pair16(mut guard_buf, 0u64, max_u64, z32)
+    image.store_pair12(mut guard_buf, 53u64, 0u64, z32)
+    image.store_pair12(mut guard_buf, 0u64, max_u64, z32)
+    image.png_wave8_bpp2_up_paeth(mut guard_buf, 0u64, 0u64, 32u64, 30u64, 0xffu8)
+    image.png_wave8_bpp2_up_paeth(mut guard_buf, 0u64, 0u64, 33u64, 33u64, 0xffu8)
+    image.png_wave8_bpp2_up_paeth(mut guard_buf, 0u64, 0u64, max_u64, 32u64, 0xffu8)
+    image.png_wave8_rgba(mut guard_buf, 0u64, 0u64, 48u64, 48u64, 3u8)
+    image.png_wave8_rgba(mut guard_buf, 0u64, 0u64, 48u64, 44u64, 4u8)
+    image.png_wave8_rgba(mut guard_buf, 0u64, 0u64, max_u64, 48u64, 4u8)
+    image.png_wave8_rgb(mut guard_buf, 0u64, 0u64, 48u64, 48u64, 3u8)
+    image.png_wave8_rgb(mut guard_buf, 0u64, 0u64, 48u64, 45u64, 4u8)
+    image.png_wave8_rgb(mut guard_buf, 0u64, 0u64, max_u64, 48u64, 4u8)
+    for i in 0..64u64 { assert guard_buf[i] == sentinel }
+    // pack_pair16 + transpose_4x4_px_x2 round-trip (involution)
+    let r0 = image.pack_pair16(std.simd.u8x16.from_array([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]), std.simd.u8x16.splat(1u8))
+    let r1 = std.simd.u8x32.splat(2u8)
+    let r2 = std.simd.u8x32.splat(3u8)
+    let r3 = std.simd.u8x32.splat(4u8)
+    let (t0, t1, t2, t3) = image.transpose_4x4_px_x2(r0, r1, r2, r3)
+    let (u0, u1, u2, u3) = image.transpose_4x4_px_x2(t0, t1, t2, t3)
+    assert (u0 == r0).bitmask() == 0xffff_ffffu32 && (u3 == r3).bitmask() == 0xffff_ffffu32
+    // store_pair16 / store_pair12 positive controls with untouched sentinels
+    let sp: Vec<u8> = Vec.filled(64u64, sentinel)
+    image.store_pair16(mut sp, 4u64, 32u64, z32)
+    assert sp[3] == sentinel && sp[4] == 0x11u8 && sp[19] == 0x11u8 && sp[20] == sentinel && sp[32] == 0x11u8 && sp[47] == 0x11u8 && sp[48] == sentinel
+    let sp12: Vec<u8> = Vec.filled(64u64, sentinel)
+    image.store_pair12(mut sp12, 4u64, 32u64, z32)
+    assert sp12[3] == sentinel && sp12[4] == 0x11u8 && sp12[15] == 0x11u8 && sp12[16] == sentinel && sp12[32] == 0x11u8 && sp12[43] == 0x11u8 && sp12[44] == sentinel
+    // Positive parity: png_wave8_bpp2_up_paeth vs scalar wave_scalar_up_or_paeth across masks & widths 32..66
+    let rng: std.rand.Rng = std.rand.seeded(0x2468_ace1u64)
+    let b2_widths: [u64; 5] = [32u64, 34u64, 40u64, 54u64, 66u64]
+    let b2_masks: [u8; 4] = [0x00u8, 0xaau8, 0x55u8, 0xffu8]
+    for wi in 0..5u64 {
+        let rb = b2_widths[wi]
+        let st = rb + 1u64
+        for mi in 0..4u64 {
+            let mask = b2_masks[mi]
+            let total = 9u64 * st + 16u64
+            let a: Vec<u8> = Vec.filled(total, sentinel)
+            for i in 0..(9u64 * st) {
+                a[i + 8u64] = (rng.next() >> 56u64).to_u8()
+            }
+            let b = a.clone()
+            let prev = 8u64
+            let r0 = prev + st
+            image.png_wave8_bpp2_up_paeth(mut a, r0, prev, st, rb, mask)
+            for k in 0..8u64 {
+                let is_p = ((mask >> k.to_u8()) & 1u8) != 0u8
+                image.wave_scalar_up_or_paeth(mut b, r0 + k * st, prev + k * st, 0u64, rb, 2u64, is_p)
+            }
+            assert std.bytes.eq(a, b)
+            assert a[0] == sentinel && a[7] == sentinel && a[total - 1u64] == sentinel
+        }
+    }
+    // Positive parity: png_wave8_rgba (filter=4) and png_wave8_rgb (filter=4) vs png_wave4_* across widths 48..72
+    let w4_widths: [u64; 4] = [48u64, 52u64, 64u64, 72u64]
+    for wi in 0..4u64 {
+        let rb = w4_widths[wi]
+        let st = rb + 1u64
+        let total = 9u64 * st + 16u64
+        let a: Vec<u8> = Vec.filled(total, sentinel)
+        for i in 0..(9u64 * st) {
+            a[i + 8u64] = (rng.next() >> 56u64).to_u8()
+        }
+        let b = a.clone()
+        let prev = 8u64; let r0 = prev + st
+        image.png_wave8_rgba(mut a, r0, prev, st, rb, 4u8)
+        image.png_wave4_rgba(mut b, r0, prev, st, rb, 4u8)
+        image.png_wave4_rgba(mut b, r0 + 4u64 * st, r0 + 3u64 * st, st, rb, 4u8)
+        assert std.bytes.eq(a, b)
+        assert a[7] == sentinel && a[total - 1u64] == sentinel
+    }
+    let w3_widths: [u64; 4] = [48u64, 51u64, 63u64, 72u64]
+    for wi in 0..4u64 {
+        let rb = w3_widths[wi]
+        let st = rb + 1u64
+        let total = 9u64 * st + 16u64
+        let a: Vec<u8> = Vec.filled(total, sentinel)
+        for i in 0..(9u64 * st) {
+            a[i + 8u64] = (rng.next() >> 56u64).to_u8()
+        }
+        let b = a.clone()
+        let prev = 8u64; let r0 = prev + st
+        image.png_wave8_rgb(mut a, r0, prev, st, rb, 4u8)
+        image.png_wave4_rgb(mut b, r0, prev, st, rb, 4u8)
+        image.png_wave4_rgb(mut b, r0 + 4u64 * st, r0 + 3u64 * st, st, rb, 4u8)
+        assert std.bytes.eq(a, b)
+        assert a[7] == sentinel && a[total - 1u64] == sentinel
+    }
+    // build_literal_table_fast guard (block.len() > 65535 returns (0, 0))
+    let big_blk: Vec<u8> = Vec.filled(65536u64, 0u8)
+    let hs = image.png.HuffScratch.new()
+    let (h_bits, h_mode) = image.png.build_literal_table_fast(big_blk, mut hs)
+    assert h_bits == 0u64 && h_mode == 0u8
+    // Explicit 65,535-identical-byte positive control (no u16 histogram overflow; exact 1-bit code)
+    let max_blk: Vec<u8> = Vec.filled(65535u64, 5u8)
+    let hs_max = image.png.HuffScratch.new()
+    let (m_bits, m_min) = image.png.build_literal_table_fast(max_blk, mut hs_max)
+    assert m_bits == 66642u64 && m_min == 1u8 && hs_max.pair_mode == 1u8
+    assert hs_max.weight[5] == 2048u16 && hs_max.weight[256] == 1u16
+    assert hs_max.words[5] == 1u32 && hs_max.words[256] == 65u32
+    for i in 0..257u64 {
+        if i != 5u64 && i != 256u64 {
+            assert hs_max.weight[i] == 0u16 && hs_max.words[i] == 0u32
+        }
+    }
+}
+
+test "w5 is_all_byte and short_period_dominant routing with roundtrip parity" {
+    let empty: [u8; 0] = []
+    assert image.png.is_all_byte(empty, 0u8)
+    let lens: [u64; 6] = [1u64, 31u64, 32u64, 33u64, 64u64, 65u64]
+    for li in 0..6u64 {
+        let n = lens[li]
+        let buf: Vec<u8> = Vec.filled(n, 0x3cu8)
+        assert image.png.is_all_byte(buf, 0x3cu8)
+        buf[0] = 0x3du8
+        assert !image.png.is_all_byte(buf, 0x3cu8)
+        buf[0] = 0x3cu8
+        buf[n / 2u64] = 0x3bu8
+        assert !image.png.is_all_byte(buf, 0x3cu8)
+        buf[n / 2u64] = 0x3cu8
+        buf[n - 1u64] = 0x00u8
+        assert !image.png.is_all_byte(buf, 0x3cu8)
+    }
+    let tiny: Vec<u8> = Vec.filled(1_024u64, 0u8)
+    tiny[0] = 2u8
+    assert !image.png.short_period_dominant(tiny)
+    let ui_raw: Vec<u8> = Vec.filled(32_768u64, 0u8)
+    let r: u64 = 0u64
+    while r < ui_raw.len() {
+        ui_raw[r] = 2u8
+        r += 769u64
+    }
+    assert image.png.short_period_dominant(ui_raw)
+    let z_ui = image.png.compress_rows(ui_raw.clone())
+    assert z_ui[0] == 0x78u8 && z_ui[1] == 0x5eu8
+    let z_ui_l6 = std.compress.deflate.deflate_zlib(ui_raw.view_of())
+    assert z_ui.len() < z_ui_l6.len()
+    let dec_ui_raw = std.compress.deflate.inflate_zlib(z_ui, std.compress.deflate.Options.default())?
+    assert std.bytes.eq(dec_ui_raw, ui_raw)
+    let unif: Vec<u8> = Vec.filled(16_384u64, 0u8)
+    assert !image.png.short_period_dominant(unif)
+    let unif_nz: Vec<u8> = Vec.filled(20_000u64, 0x7fu8)
+    assert !image.png.short_period_dominant(unif_nz)
+    let p3: Vec<u8> = Vec.filled(4_096u64, 0u8)
+    for i in 0..p3.len() { p3[i] = (i % 3u64).to_u8() }
+    assert image.png.short_period_dominant(p3)
+    let p6: Vec<u8> = Vec.filled(4_096u64, 0u8)
+    for i in 0..p6.len() { p6[i] = if (i % 6u64) < 3u64 { 0xffu8 } else { 0x00u8 } }
+    assert image.png.short_period_dominant(p6)
+    let mix: Vec<u8> = Vec.filled(16_384u64, 0u8)
+    let rng: std.rand.Rng = std.rand.seeded(0x2468_ace1u64)
+    for i in 0..8_192u64 {
+        mix[i] = (rng.next() >> 56u64).to_u8()
+    }
+    assert !image.png.short_period_dominant(mix)
+    let w = 256u32
+    let h = 128u32
+    let solid: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    for i in 0..(w.to_u64() * h.to_u64()) {
+        solid[i * 4u64] = 42u8; solid[i * 4u64 + 1u64] = 128u8; solid[i * 4u64 + 2u64] = 213u8; solid[i * 4u64 + 3u64] = 255u8
+    }
+    let png_solid = image.png.encode(image.Image { w, h, pixels: solid.clone() })?
+    assert png_solid[41] == 0x78u8 && png_solid[42] == 0x5eu8
+    let dec_solid = image.decode(png_solid, image.Caps.default())?
+    assert std.bytes.eq(dec_solid.pixels, solid)
+    let black: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    for i in 0..(w.to_u64() * h.to_u64()) { black[i * 4u64 + 3u64] = 255u8 }
+    let png_black = image.png.encode(image.Image { w, h, pixels: black.clone() })?
+    assert png_black[41] == 0x78u8 && png_black[42] == 0x9cu8
+    let dec_black = image.decode(png_black, image.Caps.default())?
+    assert std.bytes.eq(dec_black.pixels, black)
+    let chk: Vec<u8> = Vec.filled(128u64 * 128u64 * 4u64, 0u8)
+    for y in 0..128u64 {
+        for x in 0..128u64 {
+            let v: u8 = if ((x ^ y) & 1u64) != 0u64 { 255u8 } else { 0u8 }
+            let o = (y * 128u64 + x) * 4u64
+            chk[o] = v; chk[o + 1u64] = v; chk[o + 2u64] = v; chk[o + 3u64] = 255u8
+        }
+    }
+    let png_chk = image.png.encode(image.Image { w: 128u32, h: 128u32, pixels: chk.clone() })?
+    assert png_chk[41] == 0x78u8 && png_chk[42] == 0x5eu8
+    let dec_chk = image.decode(png_chk, image.Caps.default())?
+    assert std.bytes.eq(dec_chk.pixels, chk)
+}
+
+test "w5 decode_gen_soa13_lit guards, no-pair table mode, and parity" {
+    let sentinel: u8 = 0x5au8
+    let bits: Vec<u8> = Vec.filled(8192u64, 0u8)
+    let vals: Vec<u16> = Vec.filled(8192u64, 0u16)
+    let sub: Vec<u32> = Vec.filled(2048u64, 0u32)
+    let ev: Vec<u32> = Vec.filled(512u64, 0u32)
+    let dist: Vec<u32> = Vec.filled(2048u64, 0u32)
+    // Low-pair-mass min_len=6 tree: 1 sym len 6 + 125 syms len 7 + 2 syms len 8 (Kraft = 1).
+    let l6 = [0u8; 320]
+    l6[0] = 6u8
+    for s in 1..126u64 { l6[s] = 7u8 }
+    l6[126] = 8u8
+    l6[256] = 8u8
+    l6[257] = 1u8
+    assert image.png.build_gen_soa13_mode(l6, 257u64, false, mut bits, mut vals, mut sub, mut ev) == 1u8
+    for i in 0..8192u64 { assert (bits[i] & 0x40u8) == 0u8 }
+    let bits_p: Vec<u8> = Vec.filled(8192u64, 0u8)
+    assert image.png.build_gen_soa13_mode(l6, 257u64, true, mut bits_p, mut vals, mut sub, mut ev) == 1u8
+    let pairs: u64 = 0u64
+    for i in 0..8192u64 { if (bits_p[i] & 0x40u8) != 0u8 { pairs += 1u64 } }
+    assert pairs > 0u64
+    assert image.png.build_gen_soa13_mode(l6, 257u64, false, mut bits, mut vals, mut sub, mut ev) == 1u8
+    let body32: Vec<u8> = Vec.filled(32u64, 0u8)
+    let out32: Vec<u8> = Vec.filled(32u64, sentinel)
+    let short_b: Vec<u8> = Vec.filled(16u64, 0u8)
+    let empty_u8: Vec<u8> = []
+    let pos: u64 = 0u64
+    let fb_bad = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 64u64 }
+    assert !image.png.decode_gen_soa13_lit_run(body32, bits, vals, 16u64, 16u64, mut fb_bad, mut pos, mut out32)
+    let fb_ok = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 0u64 }
+    assert !image.png.decode_gen_soa13_lit_run(body32, short_b, vals, 16u64, 16u64, mut fb_ok, mut pos, mut out32)
+    assert !image.png.decode_gen_soa13_lit_run(empty_u8, bits, vals, 0u64, 0u64, mut fb_ok, mut pos, mut out32)
+    assert !image.png.decode_gen_soa13_lit_run(body32, bits, vals, 25u64, 16u64, mut fb_ok, mut pos, mut out32)
+    assert !image.png.decode_gen_soa13_lit_run(body32, bits, vals, 16u64, 17u64, mut fb_ok, mut pos, mut out32)
+    let dr = false
+    assert image.png.decode_gen_soa13_lit(empty_u8, bits, vals, sub, ev, l6, 257u64, 1u64, mut dr, mut dist, 32768u64, 300u64, mut fb_ok, mut pos, mut out32) == 0u8
+    assert image.png.decode_gen_soa13_lit(body32, bits, vals, sub, ev, l6, 257u64, 1u64, mut dr, mut dist, 0u64, std.u64.MAX, mut fb_ok, mut pos, mut out32) == 0u8
+    for i in 0..32u64 { assert out32[i] == sentinel }
+    let bad_tags: [u8; 3] = [0x80u8, 0x47u8, 0x00u8]
+    for ti in 0..3u64 {
+        let bt_bad: Vec<u8> = Vec.filled(8192u64, bad_tags[ti])
+        let fbt = image.png.FastBits { at: 0u64, buf: 0u64, cnt: 0u64 }
+        let pt: u64 = 0u64
+        assert image.png.decode_gen_soa13_lit_run(body32, bt_bad, vals, 24u64, 16u64, mut fbt, mut pt, mut out32)
+        assert pt == 0u64
+    }
+    for i in 0..32u64 { assert out32[i] == sentinel }
+    let fb_edge = image.png.FastBits { at: 24u64, buf: 0u64, cnt: 5u64 }
+    let p_edge: u64 = 0u64
+    assert !image.png.decode_gen_soa13_lit_run(body32, bits, vals, 24u64, 16u64, mut fb_edge, mut p_edge, mut out32)
+    assert fb_edge.at == 31u64 && fb_edge.cnt == 61u64 && p_edge == 0u64
+    let codes6 = [0u32; 320]
+    w4_build_codes(l6, 0u64, 257u64, mut codes6)
+    let z6: Vec<u8> = Vec.with_capacity_u8(8192u64)
+    z6.push(0x78u8); z6.push(0x9cu8)
+    let acc: u64 = 0u64
+    let used: u64 = 0u64
+    w4_put_bits(mut z6, mut acc, mut used, 5u64, 3u64)
+    w4_put_bits(mut z6, mut acc, mut used, 0u64, 5u64)
+    w4_put_bits(mut z6, mut acc, mut used, 0u64, 5u64)
+    w4_put_bits(mut z6, mut acc, mut used, 15u64, 4u64)
+    for i in 0..19u64 { w4_put_bits(mut z6, mut acc, mut used, if i < 3u64 { 0u64 } else { 4u64 }, 3u64) }
+    for s in 0..258u64 { w4_put_bits(mut z6, mut acc, mut used, std.compress.deflate.reverse_bits(l6[s].to_u32(), 4u64).to_u64(), 4u64) }
+    let raw6: Vec<u8> = Vec.with_capacity_u8(4608u64)
+    for k in 0..4608u64 {
+        let sym = (k * 37u64 + 13u64) % 127u64
+        raw6.push(sym.to_u8())
+        w4_put_bits(mut z6, mut acc, mut used, codes6[sym].to_u64(), l6[sym].to_u64())
+    }
+    w4_put_bits(mut z6, mut acc, mut used, codes6[256].to_u64(), l6[256].to_u64())
+    if used > 0u64 { z6.push((acc & 255u64).to_u8()) }
+    let adl = std.compress.deflate.adler32(raw6.view_of())
+    z6.push((adl >> 24u32).to_u8()); z6.push(((adl >> 16u32) & 255u32).to_u8()); z6.push(((adl >> 8u32) & 255u32).to_u8()); z6.push((adl & 255u32).to_u8())
+    w4_assert_soa_boundaries(z6.view_of(), raw6.view_of())?
+    let l7 = [0u8; 320]
+    for s in 0..127u64 { l7[s] = 7u8 }
+    l7[127] = 8u8
+    l7[256] = 8u8
+    l7[257] = 1u8
+    let codes7 = [0u32; 320]
+    w4_build_codes(l7, 0u64, 257u64, mut codes7)
+    let z7: Vec<u8> = Vec.with_capacity_u8(8192u64)
+    z7.push(0x78u8); z7.push(0x9cu8)
+    let acc7: u64 = 0u64
+    let used7: u64 = 0u64
+    w4_put_bits(mut z7, mut acc7, mut used7, 5u64, 3u64)
+    w4_put_bits(mut z7, mut acc7, mut used7, 0u64, 5u64)
+    w4_put_bits(mut z7, mut acc7, mut used7, 0u64, 5u64)
+    w4_put_bits(mut z7, mut acc7, mut used7, 15u64, 4u64)
+    for i in 0..19u64 { w4_put_bits(mut z7, mut acc7, mut used7, if i < 3u64 { 0u64 } else { 4u64 }, 3u64) }
+    for s in 0..258u64 { w4_put_bits(mut z7, mut acc7, mut used7, std.compress.deflate.reverse_bits(l7[s].to_u32(), 4u64).to_u64(), 4u64) }
+    let raw7: Vec<u8> = Vec.with_capacity_u8(4608u64)
+    for k in 0..4608u64 {
+        let sym = (k * 53u64 + 7u64) & 127u64
+        raw7.push(sym.to_u8())
+        w4_put_bits(mut z7, mut acc7, mut used7, codes7[sym].to_u64(), l7[sym].to_u64())
+    }
+    w4_put_bits(mut z7, mut acc7, mut used7, codes7[256].to_u64(), l7[256].to_u64())
+    if used7 > 0u64 { z7.push((acc7 & 255u64).to_u8()) }
+    let adl7 = std.compress.deflate.adler32(raw7.view_of())
+    z7.push((adl7 >> 24u32).to_u8()); z7.push(((adl7 >> 16u32) & 255u32).to_u8()); z7.push(((adl7 >> 8u32) & 255u32).to_u8()); z7.push((adl7 & 255u32).to_u8())
+    w4_assert_soa_boundaries(z7.view_of(), raw7.view_of())?
+}
+
+test "w6 wave8_rgb_avg guards, sentinels, and scalar parity" {
+    let sentinel: u8 = 0xa5u8
+    let max_u64: u64 = 0xffff_ffff_ffff_ffffu64
+    let empty: Vec<u8> = Vec.with_capacity_u8(0u64)
+    {
+        let ev = empty.view_of_mut()
+        image.png.wave8_rgb_avg(mut ev, 0u64, 0u64, 48u64, 48u64)
+    }
+    let guard: Vec<u8> = Vec.filled(64u64, sentinel)
+    {
+        let gv = guard.view_of_mut()
+        image.png.wave8_rgb_avg(mut gv, 0u64, 0u64, 48u64, 45u64)
+        image.png.wave8_rgb_avg(mut gv, 0u64, 0u64, 51u64, 49u64)
+        image.png.wave8_rgb_avg(mut gv, 0u64, 0u64, 47u64, 48u64)
+        image.png.wave8_rgb_avg(mut gv, 65u64, 0u64, 48u64, 48u64)
+        image.png.wave8_rgb_avg(mut gv, 0u64, 65u64, 48u64, 48u64)
+        image.png.wave8_rgb_avg(mut gv, 17u64, 0u64, 48u64, 48u64)
+        image.png.wave8_rgb_avg(mut gv, 0u64, 17u64, 48u64, 48u64)
+        image.png.wave8_rgb_avg(mut gv, 0u64, 0u64, max_u64, 48u64)
+        image.png.wave8_rgb_avg(mut gv, 0u64, 0u64, 48u64, 48u64)
+    }
+    for i in 0..64u64 { assert guard[i] == sentinel }
+
+    // Cover minimal (48), all tail remainders mod 12, and wider rows (192),
+    // for both tightly packed (stride == row_bytes) and filter-byte-separated
+    // (stride == row_bytes + 1) layouts with untouched sentinel borders.
+    let widths = [48u64, 51u64, 54u64, 57u64, 60u64, 63u64, 72u64, 99u64, 192u64]
+    let pad: u64 = 17u64
+    for wi in 0..9u64 {
+        let row = widths[wi]
+        for gap in 0..2u64 {
+            let stride = row + gap
+            let total = pad + stride * 9u64 + pad
+            let got: Vec<u8> = Vec.filled(total, sentinel)
+            let want: Vec<u8> = Vec.filled(total, sentinel)
+            let rng: std.rand.Rng = std.rand.seeded(row * 131u64 + gap * 17u64 + 7u64)
+            let prev = pad + gap
+            let r0 = prev + stride
+            for k in 0..9u64 {
+                let base = pad + k * stride
+                if gap == 1u64 {
+                    got[base] = 3u8
+                    want[base] = 3u8
+                }
+                for c in 0..row {
+                    let v = (rng.next() >> 56u64).to_u8()
+                    got[base + gap + c] = v
+                    want[base + gap + c] = v
+                }
+            }
+            {
+                let gv = got.view_of_mut()
+                image.png.wave8_rgb_avg(mut gv, r0, prev, stride, row)
+            }
+            for k in 0..8u64 {
+                let dst = r0 + k * stride
+                let up = dst - stride
+                for c in 0..row {
+                    let a: u16 = if c >= 3u64 { want[dst + c - 3u64].to_u16() } else { 0u16 }
+                    let b: u16 = want[up + c].to_u16()
+                    want[dst + c] = want[dst + c].wrapping_add(((a + b) >> 1u16).to_u8())
+                }
+            }
+            for i in 0..total { assert got[i] == want[i] }
+        }
+    }
+
+    // End-to-end encode/decode parity on an opaque noisy 64x24 RGB frame
+    // (selects Avg filter rows -> exercises wave8_rgb_avg in png_finish_direct,
+    // plus dynamic/pair photo Huffman emitter with the explicit n_out bounds guard).
+    let w: u64 = 64u64
+    let h: u64 = 24u64
+    let px: Vec<u8> = Vec.filled(w * h * 4u64, 255u8)
+    let rng: std.rand.Rng = std.rand.seeded(0x1234_5678_9abc_def0u64)
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4u64
+            let n = ((rng.next() >> 56u64) & 3u64).to_u8()
+            px[idx] = (x * 4u64 + y * 2u64).to_u8().wrapping_add(n)
+            px[idx + 1u64] = (x * 2u64 + y * 6u64).to_u8().wrapping_add(n)
+            px[idx + 2u64] = (x * 3u64 + y * 3u64).to_u8().wrapping_add(n)
+        }
+    }
+    let img = image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px.clone() }
+    let enc = image.png.encode(img)?
+    let dec = image.decode(enc.view_of(), image.Caps.default())?
+    assert dec.w == w.to_u32() && dec.h == h.to_u32()
+    for i in 0..px.len() { assert dec.pixels[i] == px[i] }
+}
+
+test "multi-IDAT PNG decode reserves only consecutive IDAT payload bytes, not trailing ancillary chunks" {
+    let bytes = start_png(PngHeader { w: 2, h: 1 })
+    let compressed = zlib_stored(b"\x00\x01\x02\x03\x04\x05\x06\x07\x08")
+    // Leading empty IDAT + two payload IDATs + 4 MiB trailing tEXt chunk + IEND.
+    chunk(mut bytes, b"IDAT", b"")
+    chunk(mut bytes, b"IDAT", compressed.view_of()[0..5])
+    chunk(mut bytes, b"IDAT", compressed.view_of()[5..compressed.len()])
+    let pad: Vec<u8> = Vec.filled<u8>(4_194_304, 65u8)
+    pad[0] = 97u8; pad[1] = 0u8
+    chunk(mut bytes, b"tEXt", pad.view_of())
+    chunk(mut bytes, b"IEND", b"")
+
+    let b0 = std.perf.heap_bytes()
+    let decoded = image.decode(bytes.view_of(), image.Caps.default())?
+    let delta = std.perf.heap_bytes() - b0
+    assert decoded.w == 2u32 && decoded.h == 1u32
+    assert std.bytes.eq(decoded.pixels, b"\x01\x02\x03\x04\x05\x06\x07\x08")
+    assert delta < 1_048_576u64
+
+    // All-empty multi-IDAT stream still fails cleanly instead of succeeding or re-scanning.
+    let empty_idat = start_png(PngHeader { w: 2, h: 1 })
+    chunk(mut empty_idat, b"IDAT", b"")
+    chunk(mut empty_idat, b"IDAT", b"")
+    chunk(mut empty_idat, b"IEND", b"")
+    assert (try image.decode(empty_idat.view_of(), image.Caps.default())) is .Err(_)
+}
+
+priv fn make_test_png(w: u32, h: u32, depth: u8, color: u8, interlace: u8, plte: [u8], zdata: [u8]) -> Vec<u8> {
+    let out = start_png(PngHeader { w, h, depth, color, interlace })
+    if plte.len() > 0u64 { chunk(mut out, b"PLTE", plte) }
+    chunk(mut out, b"IDAT", zdata)
+    chunk(mut out, b"IEND", b"")
+    out
+}
+
+priv fn check_png_decode_into(bytes: [u8]) fails { image.Error } {
+    let caps = image.Caps.default()
+    let expected = image.decode(bytes, caps)?
+
+    // Empty output matches decode byte-for-byte, and reuse after clear() does 0 reallocations.
+    let out: Vec<u8> = []
+    let h1 = image.decode_into(bytes, caps, mut out)?
+    assert h1.format == .Png && h1.w == expected.w && h1.h == expected.h
+    assert std.bytes.eq(out.view_of(), expected.pixels.view_of())
+    for i in 0..out.len() { out[i] = 0xa5u8 }
+    out.clear()
+    let cap_before = out.cap()
+    let h2 = image.decode_into(bytes, caps, mut out)?
+    assert h2.w == expected.w && h2.h == expected.h
+    assert out.cap() == cap_before
+    assert std.bytes.eq(out.view_of(), expected.pixels.view_of())
+
+    // decode_source_into also reuses capacity and matches byte-for-byte.
+    out.clear()
+    let src = image.image_source(bytes, caps)?
+    let hs = image.decode_source_into(bytes, move src, caps, .Fancy, mut out)?
+    assert hs.w == expected.w && hs.h == expected.h
+    assert out.cap() == cap_before
+    assert std.bytes.eq(out.view_of(), expected.pixels.view_of())
+
+    // Non-empty prefix is preserved verbatim and pixels are appended immediately after it.
+    let prefixed: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x55u8]
+    let hp = image.decode_into(bytes, caps, mut prefixed)?
+    assert hp.w == expected.w && hp.h == expected.h
+    assert prefixed.len() == 5u64 + expected.pixels.len()
+    assert std.bytes.eq(prefixed.view_of()[0..5], b"\xde\xad\xbe\xef\x55")
+    assert std.bytes.eq(prefixed.view_of()[5..prefixed.len()], expected.pixels.view_of())
+}
+
+priv fn assert_png_decode_into_err(bytes: [u8], caps: image.Caps) {
+    let prefixed: Vec<u8> = [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x55u8]
+    assert (try image.decode_into(bytes, caps, mut prefixed)) is .Err(_)
+    assert prefixed.len() == 5u64 && std.bytes.eq(prefixed.view_of(), b"\xde\xad\xbe\xef\x55")
+
+    let small: Vec<u8> = Vec.with_capacity_u8(16u64)
+    let small_cap = small.cap()
+    assert (try image.decode_into(bytes, caps, mut small)) is .Err(_)
+    assert small.len() == 0u64 && small.cap() == small_cap
+}
+
+test "PNG ignores bytes after the zlib checksum but still requires a complete stream and exact rows" {
+    let caps = image.Caps.default()
+    let z = zlib_stored(b"\x00\x24\x68\xac")
+    let end = z.len()
+    z.push_bytes(b"\x00\xde\xad\xbe\xef")
+    let png = make_test_png(1, 1, 8, 2, 0, b"", z)
+    assert std.bytes.eq(image.decode(png, caps)?.pixels, b"\x24\x68\xac\xff")
+    check_png_decode_into(png)?
+
+    let short = make_test_png(1, 1, 8, 2, 0, b"", z[0..end - 1])
+    assert (try image.decode(short, caps)) is .Err(.Malformed)
+    let incomplete = make_test_png(1, 1, 8, 6, 0, b"", z)
+    assert (try image.decode(incomplete, caps)) is .Err(.Malformed)
+    assert_png_decode_into_err(incomplete, caps)
+    let excess = make_test_png(1, 1, 8, 0, 0, b"", z)
+    assert (try image.decode(excess, caps)) is .Err(.Malformed)
+
+    // A second, correct checksum at the end cannot repair a damaged trailer.
+    let adler = std.bytes.load_u32_be(z, end - 4)
+    z[end - 1] = z[end - 1] ^ 1
+    z.push_u32_be(adler)
+    let corrupt = make_test_png(1, 1, 8, 2, 0, b"", z)
+    assert (try image.decode(corrupt, caps)) is .Err(.Malformed)
+    assert_png_decode_into_err(corrupt, caps)
+}
+
+test "PNG uses opaque black for missing packed and Adam7 palette entries" {
+    let caps = image.Caps.default()
+    let plte = b"\x12\x34\x56"
+    let packed = w3_build_png(3, 1, 2, 3, b"\x30", b"\x00", plte, b"\x40")
+    assert std.bytes.eq(image.decode(packed, caps)?.pixels, b"\x12\x34\x56\x40\x00\x00\x00\xff\x12\x34\x56\x40")
+
+    // Adam7 pass 1 supplies the missing index, pass 6 the valid one.
+    let interlaced = make_test_png(2, 1, 8, 3, 1, plte, zlib_stored(b"\x00\xff\x00\x00"))
+    assert std.bytes.eq(image.decode(interlaced, caps)?.pixels, b"\x00\x00\x00\xff\x12\x34\x56\xff")
+}
+
+test "PNG decode_into matches decode, reuses capacity, and preserves out on error" {
+    let caps = image.Caps.default()
+
+    // Direct 8-bit RGB wide (w=12 >= 9) and narrow (w=3 < 9).
+    let rgb_wide_raw: Vec<u8> = []
+    for y in 0..4u32 {
+        rgb_wide_raw.push(0u8)
+        for x in 0..12u32 {
+            rgb_wide_raw.push(((x * 19u32 + y * 31u32) & 255u32).to_u8())
+            rgb_wide_raw.push(((x * 7u32 + y * 53u32 + 11u32) & 255u32).to_u8())
+            rgb_wide_raw.push(((x * 41u32 + y * 13u32 + 29u32) & 255u32).to_u8())
+        }
+    }
+    let rgb_wide = make_test_png(12u32, 4u32, 8u8, 2u8, 0u8, b"", zlib_stored(rgb_wide_raw.view_of()).view_of())
+    check_png_decode_into(rgb_wide.view_of())?
+
+    let rgb_narrow_raw: Vec<u8> = []
+    for y in 0..2u32 {
+        rgb_narrow_raw.push(0u8)
+        for x in 0..3u32 {
+            rgb_narrow_raw.push((10u32 + x * 40u32).to_u8())
+            rgb_narrow_raw.push((20u32 + y * 80u32).to_u8())
+            rgb_narrow_raw.push((30u32 + x * 15u32 + y * 25u32).to_u8())
+        }
+    }
+    let rgb_narrow = make_test_png(3u32, 2u32, 8u8, 2u8, 0u8, b"", zlib_stored(rgb_narrow_raw.view_of()).view_of())
+    check_png_decode_into(rgb_narrow.view_of())?
+
+    // Direct 8-bit RGBA (stored and compressed via png_encode).
+    let rgba_raw: Vec<u8> = []
+    let rgba_px: Vec<u8> = []
+    for y in 0..4u32 {
+        rgba_raw.push(0u8)
+        for x in 0..12u32 {
+            let r = ((x * 23u32 + y * 17u32) & 255u32).to_u8()
+            let g = ((x * 11u32 + y * 43u32) & 255u32).to_u8()
+            let b = ((x * 37u32 + y * 5u32) & 255u32).to_u8()
+            let a = (if (x + y) % 2u32 == 0u32 { 255u32 } else { 128u32 }).to_u8()
+            rgba_raw.push(r); rgba_raw.push(g); rgba_raw.push(b); rgba_raw.push(a)
+            rgba_px.push(r); rgba_px.push(g); rgba_px.push(b); rgba_px.push(a)
+        }
+    }
+    let rgba_stored = make_test_png(12u32, 4u32, 8u8, 6u8, 0u8, b"", zlib_stored(rgba_raw.view_of()).view_of())
+    check_png_decode_into(rgba_stored.view_of())?
+    let rgba_enc = image.png_encode(image.Image { w: 12u32, h: 4u32, pixels: move rgba_px })?
+    check_png_decode_into(rgba_enc.view_of())?
+
+    // Non-direct: 8-bit grayscale and 8-bit indexed palette.
+    let gray_raw: Vec<u8> = [0u8, 10u8, 20u8, 30u8, 0u8, 200u8, 210u8, 220u8]
+    let gray_png = make_test_png(3u32, 2u32, 8u8, 0u8, 0u8, b"", zlib_stored(gray_raw.view_of()).view_of())
+    check_png_decode_into(gray_png.view_of())?
+
+    let plte = b"\xff\x00\x00\x00\xff\x00\x00\x00\xff\x11\x22\x33"
+    let pal_raw: Vec<u8> = [0u8, 0u8, 1u8, 0u8, 2u8, 3u8]
+    let pal_png = make_test_png(2u32, 2u32, 8u8, 3u8, 0u8, plte, zlib_stored(pal_raw.view_of()).view_of())
+    check_png_decode_into(pal_png.view_of())?
+
+    // Non-direct: Adam7 interlaced 1x1 RGBA (only pass 1 is non-empty: 1 filter byte + 4 RGBA bytes).
+    let ilace_raw: Vec<u8> = [0u8, 0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    let ilace_png = make_test_png(1u32, 1u32, 8u8, 6u8, 1u8, b"", zlib_stored(ilace_raw.view_of()).view_of())
+    check_png_decode_into(ilace_png.view_of())?
+
+    // Error paths: truncated outer stream, mid-frame truncated IDAT, bad filter byte, pixel limit.
+    assert_png_decode_into_err(rgb_wide.view_of()[0..rgb_wide.len() / 2u64], caps)
+    assert_png_decode_into_err(rgba_enc.view_of()[0..rgba_enc.len() / 2u64], caps)
+
+    let short_rgb = make_test_png(12u32, 4u32, 8u8, 2u8, 0u8, b"", zlib_stored(rgb_wide_raw.view_of()[0..37]).view_of())
+    assert_png_decode_into_err(short_rgb.view_of(), caps)
+    let short_rgba = make_test_png(12u32, 4u32, 8u8, 6u8, 0u8, b"", zlib_stored(rgba_raw.view_of()[0..49]).view_of())
+    assert_png_decode_into_err(short_rgba.view_of(), caps)
+    let short_gray = make_test_png(3u32, 2u32, 8u8, 0u8, 0u8, b"", zlib_stored(gray_raw.view_of()[0..4]).view_of())
+    assert_png_decode_into_err(short_gray.view_of(), caps)
+
+    // Invalid filter byte on row 1 (after inflating full expected byte count).
+    let bad_filt = rgba_raw.clone()
+    bad_filt[49] = 99u8
+    let bad_filt_png = make_test_png(12u32, 4u32, 8u8, 6u8, 0u8, b"", zlib_stored(bad_filt.view_of()).view_of())
+    assert_png_decode_into_err(bad_filt_png.view_of(), caps)
+
+    // Also confirm a warm pre-sized empty buffer stays untouched on mid-frame failure.
+    let warm: Vec<u8> = Vec.with_capacity_u8(512u64)
+    let warm_cap = warm.cap()
+    assert (try image.decode_into(bad_filt_png.view_of(), caps, mut warm)) is .Err(.Malformed)
+    assert warm.len() == 0u64 && warm.cap() == warm_cap
+
+    assert_png_decode_into_err(rgb_wide.view_of(), image.Caps { max_pixels: 4u64 })
+    assert_png_decode_into_err(rgba_enc.view_of(), image.Caps { max_pixels: 4u64 })
+    assert_png_decode_into_err(gray_png.view_of(), image.Caps { max_pixels: 4u64 })
+}

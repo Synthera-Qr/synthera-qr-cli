@@ -1,0 +1,762 @@
+/// Unit tests for internal `image.jpeg` helpers.
+namespace image.jpeg
+
+test "rgb ycc matches rounded ITU-T T.871 conversion" {
+    let cases: [(u8, u8, u8, u8, u8, u8); 8] = [
+        (0, 255, 0, 150, 44, 21),
+        (17, 246, 4, 150, 46, 33),
+        (3, 0, 11, 2, 133, 129),
+        (20, 241, 15, 149, 52, 36),
+        (255, 0, 0, 76, 85, 255),
+        (0, 0, 255, 29, 255, 107),
+        (0, 72, 24, 45, 116, 96),
+        (0, 154, 154, 108, 154, 51),
+    ]
+    for case in cases {
+        let (y, cb, cr) = rgb_ycc_direct(case.0, case.1, case.2)
+        assert y == case.3 && cb == case.4 && cr == case.5
+    }
+}
+
+test "4:2:0 chroma boxes round like libjpeg-turbo at replicated edges" {
+    let pixels: Vec<u8> = [
+        200, 30, 30, 255, 30, 200, 30, 255, 30, 30, 200, 255,
+        220, 180, 20, 255, 20, 190, 200, 255, 190, 30, 190, 255,
+        40, 90, 160, 255, 160, 60, 40, 255, 70, 150, 90, 255,
+        240, 100, 60, 255, 60, 40, 220, 255, 100, 220, 120, 255,
+        30, 30, 30, 255, 128, 128, 128, 255, 200, 120, 40, 255,
+    ]
+    let source = image.Image { w: 3, h: 5, pixels: move pixels }
+    let y_block = [0i16; 64]
+    let cb_block = [0i16; 64]
+    let cr_block = [0i16; 64]
+    tile_420(source, 0, 0, 0, mut y_block, mut cb_block, mut cr_block)
+    assert cb_block[0] == -35
+    assert cr_block[0] == -10
+    assert cb_block[1] == 69
+    assert cr_block[1] == 27
+    assert cb_block[8] == 15
+    assert cr_block[8] == 22
+    assert cb_block[27] == -53
+    assert cr_block[27] == 47
+    assert y_block[3] == -79
+    assert y_block[7 * 8] == -98
+    let blue = image.Image { w: 1, h: 1, pixels: [0, 0, 255, 0] }
+    tile_420(blue, 0, 0, 0, mut y_block, mut cb_block, mut cr_block)
+    assert cb_block[0] == 127
+}
+
+test "4:2:0 encode writes a baseline header and roundtrips odd edges" {
+    let pixels: Vec<u8> = []
+    for y in 0..9u32 {
+        for x in 0..17u32 {
+            pixels.push((x * 15).to_u8())
+            pixels.push((y * 25).to_u8())
+            pixels.push(((x + y) * 10).to_u8())
+            pixels.push(255)
+        }
+    }
+    let source = image.Image { w: 17, h: 9, pixels: move pixels }
+    let encoded = image.jpeg_encode_420(source, 90)?
+    assert encoded[0] == 0xff && encoded[1] == 0xd8
+    assert encoded[encoded.len() - 2] == 0xff && encoded[encoded.len() - 1] == 0xd9
+    let sof: u64 = 0
+    for i in 2..encoded.len() - 1 {
+        if encoded[i] == 0xff && encoded[i + 1] == 0xc0 { sof = i }
+    }
+    assert sof > 0 && encoded[sof + 4] == 8
+    assert encoded[sof + 5] == 0 && encoded[sof + 6] == 9
+    assert encoded[sof + 7] == 0 && encoded[sof + 8] == 17
+    assert encoded[sof + 9] == 3
+    assert encoded[sof + 11] == 0x22 && encoded[sof + 14] == 0x11 && encoded[sof + 17] == 0x11
+    let decoded = image.jpeg_decode(encoded, image.Caps.default(), 8)?
+    assert decoded.w == 17 && decoded.h == 9 && decoded.pixels.len() == 612
+    let total: u32 = 0
+    for i in 0..decoded.pixels.len() {
+        if i % 4 != 3 {
+            let a = decoded.pixels[i]
+            let b = source.pixels[i]
+            total += if a > b { (a - b).to_u32() } else { (b - a).to_u32() }
+        }
+    }
+    assert total < 459 * 12
+}
+
+/// libjpeg-turbo 3.2, quality 92, 2×2 luma sampling, default Huffman
+/// tables. Both dimensions cut the MCU at a complete 8-pixel boundary.
+test "4:2:0 pads downsampled chroma and emits empty dummy blocks" {
+    let pixels: Vec<u8> = []
+    for i in 0..256u32 { pixels.push(((i * 53 + i * i * 27) ^ (i >> 1)).to_u8()) }
+    let encoded = image.jpeg_encode_420(image.Image { w: 8, h: 8, pixels }, 92)?
+    assert std.hash.crc32(encoded) == 0x3eecba39
+}
+
+test "DC prediction follows libjpeg overflow rules" {
+    let dc = Huffman.empty()
+    dc.present = true
+    dc.counts[1] = 1
+    dc.symbols = [15]
+    let ac = Huffman.empty()
+    ac.present = true
+    ac.counts[1] = 1
+    ac.symbols = [0]
+    let data: [u8] = [0x7f, 0xff, 0x00, 0x00]
+    let coeffs: Vec<i16> = Vec.with_capacity(64)
+    for _ in 0..64 { coeffs.push(0) }
+    let baseline_bits = Bits { at: 0, buffer: 0, count: 0 }
+    let block = [0i16; 256]
+    let next = baseline_block(data, mut baseline_bits, mut block, dc, ac, std.i32.MAX - 100)?
+    assert next == (std.i32.MAX - 100).wrapping_add(32767)
+    let progressive_bits = Bits { at: 0, buffer: 0, count: 0 }
+    let result: Result<i32, image.Error> = try { .Ok(dc_first(data, mut progressive_bits, data.len, mut coeffs, 0, dc, 0, std.i32.MAX - 100)?) } catch { err => .Err(err) }
+    match result {
+        .Err(.Malformed) => assert true,
+        _ => assert false,
+    }
+}
+
+test "scan work budget stops excess and overflowing coefficient passes" {
+    assert advance_scan_work(0, 64, 1024)? == 64
+    assert advance_scan_work(std.u64.MAX - 5, 5, std.u64.MAX)? == std.u64.MAX
+    assert advance_scan_work(10, 0, 10)? == 10
+    assert (try { let _ = advance_scan_work(1024, 1, 1024)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { let _ = advance_scan_work(std.u64.MAX, 1, std.u64.MAX)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { let _ = advance_scan_work(std.u64.MAX - 5, 6, std.u64.MAX)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { let _ = advance_scan_work(std.u64.MAX, std.u64.MAX, 100)?; false } catch { e => e is image.Error.Malformed })
+    assert (try { let _ = advance_scan_work(50, 0, 10)?; false } catch { e => e is image.Error.Malformed })
+}
+
+test "ac_first and ac_refine reject out-of-band coefficient writes" {
+    let counts = [0u8; 17]
+    counts[1] = 2u8
+    // Code '0' = symbol 0x31 (run=3, size=1), sign bit '1' (+1), code '1' = EOB (0x00).
+    let seg: [u8] = [0x60u8, 0u8, 0u8, 0u8]
+    let sentinel: i16 = 12345i16
+    for mode in [0u32, 1u32] {
+        let tbl = Huffman { present: true, counts, symbols: [0x31u8, 0x00u8] }
+        if mode == 1u32 { build_prefix(mut tbl)? }
+
+        let c1: Vec<i16> = Vec.filled<i16>(64, sentinel)
+        let b1 = Bits { at: 0, buffer: 0, count: 0 }
+        let e1: u32 = 0
+        assert (try { ac_first(seg, mut b1, seg.len(), mut c1, 0, tbl, 1, 3, 0, mut e1)?; false } catch { e => e is image.Error.Malformed })
+        for i in 0..64u64 { assert c1[i] == sentinel }
+
+        let c2: Vec<i16> = Vec.filled<i16>(64, sentinel)
+        let b2 = Bits { at: 0, buffer: 0, count: 0 }
+        let e2: u32 = 0
+        assert (try { ac_first(seg, mut b2, seg.len(), mut c2, 0, tbl, 61, 63, 0, mut e2)?; false } catch { e => e is image.Error.Malformed })
+        for i in 0..64u64 { assert c2[i] == sentinel }
+
+        let c3: Vec<i16> = Vec.filled<i16>(64, sentinel)
+        c3[ZIGZAG[1].to_u64()] = 2i16
+        c3[ZIGZAG[2].to_u64()] = 0i16
+        c3[ZIGZAG[3].to_u64()] = 0i16
+        let b3 = Bits { at: 0, buffer: 0, count: 0 }
+        let e3: u32 = 0
+        assert (try { ac_refine(seg, mut b3, seg.len(), mut c3, 0, tbl, 1, 3, 0, mut e3)?; false } catch { e => e is image.Error.Malformed })
+        assert c3[ZIGZAG[1].to_u64()] == 2i16
+        assert c3[ZIGZAG[4].to_u64()] == sentinel
+
+        let c4: Vec<i16> = Vec.filled<i16>(64, sentinel)
+        c4[ZIGZAG[62].to_u64()] = 0i16
+        c4[ZIGZAG[63].to_u64()] = 0i16
+        let b4 = Bits { at: 0, buffer: 0, count: 0 }
+        let e4: u32 = 0
+        assert (try { ac_refine(seg, mut b4, seg.len(), mut c4, 0, tbl, 62, 63, 0, mut e4)?; false } catch { e => e is image.Error.Malformed })
+        assert c4[ZIGZAG[63].to_u64()] == 0i16
+
+        // Exact in-band boundary (ss=1, se=4, run=3 -> k=4 == se) succeeds.
+        let c5: Vec<i16> = Vec.filled<i16>(64, 0i16)
+        let b5 = Bits { at: 0, buffer: 0, count: 0 }
+        let e5: u32 = 0
+        ac_first(seg, mut b5, seg.len(), mut c5, 0, tbl, 1, 4, 0, mut e5)?
+        assert c5[ZIGZAG[4].to_u64()] == 1i16 && c5[ZIGZAG[5].to_u64()] == 0i16
+
+        let c6: Vec<i16> = Vec.filled<i16>(64, 0i16)
+        let b6 = Bits { at: 0, buffer: 0, count: 0 }
+        let e6: u32 = 0
+        ac_refine(seg, mut b6, seg.len(), mut c6, 0, tbl, 1, 4, 0, mut e6)?
+        assert c6[ZIGZAG[4].to_u64()] == 1i16 && c6[ZIGZAG[5].to_u64()] == 0i16
+    }
+}
+
+test "prog_ac_first_scan and prog_ac_refine_scan reject out-of-band coefficient writes" {
+    let counts = [0u8; 17]
+    counts[1] = 2u8
+    let tbl = Huffman { present: true, counts, symbols: [0x31u8, 0x00u8] }
+    build_prefix_opts(mut tbl, false)?
+    let positions = [0u64; 2048]
+    init_ac_positions(mut positions)
+    // Code '0' = symbol 0x31 (run=3, sz=1), magnitude/sign bit '1' (+1), code '1' = EOB.
+    let seg: [u8; 4] = [0x60u8, 0u8, 0u8, 0u8]
+    let sentinel: i16 = 12345i16
+
+    // prog_ac_first_scan: mid-band overrun (ss=1, se=3, run=3 -> k=4 > se).
+    let c1 = [sentinel; 64]
+    assert (try { let _ = prog_ac_first_scan(seg[0..4], 0u64, 1u64, 0u32, 0u32, 1u32, 1u64, mut c1, tbl, 1u32, 3u32, 0u32)?; false } catch { e => e is image.Error.Malformed })
+    for i in 0..64u64 { assert c1[i] == sentinel }
+
+    // prog_ac_first_scan: end-of-block overrun (ss=61, se=63, run=3 -> k=64 > 63).
+    let c2 = [sentinel; 64]
+    assert (try { let _ = prog_ac_first_scan(seg[0..4], 0u64, 1u64, 0u32, 0u32, 1u32, 1u64, mut c2, tbl, 61u32, 63u32, 0u32)?; false } catch { e => e is image.Error.Malformed })
+    for i in 0..64u64 { assert c2[i] == sentinel }
+
+    // prog_ac_refine_scan: mid-band overrun (ss=1, se=3 has <= 3 zeros, run=3 needs a 4th -> target=4 > se).
+    let c3 = [sentinel; 64]
+    c3[ZIGZAG[1].to_u64()] = 2i16
+    c3[ZIGZAG[2].to_u64()] = 0i16
+    c3[ZIGZAG[3].to_u64()] = 0i16
+    assert (try { let _ = prog_ac_refine_scan(seg[0..4], 0u64, 1u64, 0u32, 0u32, 1u32, 1u64, mut c3, tbl, positions, 1u32, 3u32, 0u32)?; false } catch { e => e is image.Error.Malformed })
+    assert c3[ZIGZAG[1].to_u64()] == 2i16
+    assert c3[ZIGZAG[4].to_u64()] == sentinel
+
+    // prog_ac_refine_scan: end-of-block overrun (ss=62, se=63, run=3 -> target=64 > 63).
+    let c4 = [sentinel; 64]
+    c4[ZIGZAG[62].to_u64()] = 0i16
+    c4[ZIGZAG[63].to_u64()] = 0i16
+    assert (try { let _ = prog_ac_refine_scan(seg[0..4], 0u64, 1u64, 0u32, 0u32, 1u32, 1u64, mut c4, tbl, positions, 62u32, 63u32, 0u32)?; false } catch { e => e is image.Error.Malformed })
+    assert c4[ZIGZAG[63].to_u64()] == 0i16
+
+    // Exact in-band boundary (ss=1, se=4, run=3 -> k=4 == se) succeeds for both scans.
+    let c5 = [0i16; 64]
+    let _ = prog_ac_first_scan(seg[0..4], 0u64, 1u64, 0u32, 0u32, 1u32, 1u64, mut c5, tbl, 1u32, 4u32, 0u32)?
+    assert c5[ZIGZAG[4].to_u64()] == 1i16 && c5[ZIGZAG[5].to_u64()] == 0i16
+
+    let c6 = [0i16; 64]
+    let _ = prog_ac_refine_scan(seg[0..4], 0u64, 1u64, 0u32, 0u32, 1u32, 1u64, mut c6, tbl, positions, 1u32, 4u32, 0u32)?
+    assert c6[ZIGZAG[4].to_u64()] == 1i16 && c6[ZIGZAG[5].to_u64()] == 0i16
+}
+
+test "decode_scan validates scan fields, indices, tables, and backing buffers" {
+    let counts = [0u8; 17]
+    counts[1] = 2u8
+    let dc_tbl = Huffman { present: true, counts, symbols: [0x00u8, 0x01u8] }
+    let ac_tbl = Huffman { present: true, counts, symbols: [0x31u8, 0x00u8] }
+    let dc: [Huffman; 1] = [dc_tbl]
+    let ac: [Huffman; 1] = [ac_tbl]
+    let data: [u8; 4] = [0x60u8, 0u8, 0u8, 0u8]
+    let seg_ok: [Segment; 1] = [Segment { start: 0, end: 4 }]
+    let meta = Metadata { w: 8, h: 8, max_h: 1, max_v: 1, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 1, progressive: true }
+    let options = image.JpegOptions { scale: 8, conversion: .Pillow }
+
+    let empty_comps: Vec<Component> = []
+    let w0: u64 = 0
+    assert (try { decode_scan(data[0..4], mut empty_comps, dc[0..1], ac[0..1], Scan { components: [], ss: 1, se: 4, ah: 0, al: 0 }, seg_ok[0..1], meta, options, mut w0)?; false } catch { e => e is image.Error.Malformed })
+
+    let one_comp: Vec<Component> = [Component { id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [1; 64], quant_latched: true, coeffs: Vec.filled<i16>(64, 0i16), plane: [] }]
+    // Component index out of bounds
+    assert (try { decode_scan(data[0..4], mut one_comp, dc[0..1], ac[0..1], Scan { components: [ScanComponent { index: 1, dc: 0, ac: 0 }], ss: 1, se: 4, ah: 0, al: 0 }, seg_ok[0..1], meta, options, mut w0)?; false } catch { e => e is image.Error.Malformed })
+    // Table index out of bounds
+    assert (try { decode_scan(data[0..4], mut one_comp, dc[0..1], ac[0..1], Scan { components: [ScanComponent { index: 0, dc: 0, ac: 9 }], ss: 1, se: 4, ah: 0, al: 0 }, seg_ok[0..1], meta, options, mut w0)?; false } catch { e => e is image.Error.Malformed })
+    // ss > se underflow guard
+    assert (try { decode_scan(data[0..4], mut one_comp, dc[0..1], ac[0..1], Scan { components: [ScanComponent { index: 0, dc: 0, ac: 0 }], ss: 5, se: 2, ah: 0, al: 0 }, seg_ok[0..1], meta, options, mut w0)?; false } catch { e => e is image.Error.Malformed })
+    // se > 63 guard
+    assert (try { decode_scan(data[0..4], mut one_comp, dc[0..1], ac[0..1], Scan { components: [ScanComponent { index: 0, dc: 0, ac: 0 }], ss: 1, se: 64, ah: 0, al: 0 }, seg_ok[0..1], meta, options, mut w0)?; false } catch { e => e is image.Error.Malformed })
+    // Segment bounds guard
+    let seg_bad: [Segment; 1] = [Segment { start: 3, end: 2 }]
+    assert (try { decode_scan(data[0..4], mut one_comp, dc[0..1], ac[0..1], Scan { components: [ScanComponent { index: 0, dc: 0, ac: 0 }], ss: 1, se: 4, ah: 0, al: 0 }, seg_bad[0..1], meta, options, mut w0)?; false } catch { e => e is image.Error.Malformed })
+    // Invalid scale rejected as Unsupported
+    assert (try { decode_scan(data[0..4], mut one_comp, dc[0..1], ac[0..1], Scan { components: [ScanComponent { index: 0, dc: 0, ac: 0 }], ss: 1, se: 4, ah: 0, al: 0 }, seg_ok[0..1], meta, image.JpegOptions { scale: 3, conversion: .Pillow }, mut w0)?; false } catch { e => e is image.Error.Unsupported })
+    // Short progressive coeffs buffer rejected
+    let short_comp: Vec<Component> = [Component { id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [1; 64], quant_latched: true, coeffs: Vec.filled<i16>(63, 0i16), plane: [] }]
+    assert (try { decode_scan(data[0..4], mut short_comp, dc[0..1], ac[0..1], Scan { components: [ScanComponent { index: 0, dc: 0, ac: 0 }], ss: 1, se: 4, ah: 0, al: 0 }, seg_ok[0..1], meta, options, mut w0)?; false } catch { e => e is image.Error.Malformed })
+    // Work overflow rejected without trapping
+    let w_max: u64 = std.u64.MAX
+    assert (try { decode_scan(data[0..4], mut one_comp, dc[0..1], ac[0..1], Scan { components: [ScanComponent { index: 0, dc: 0, ac: 0 }], ss: 1, se: 4, ah: 0, al: 0 }, seg_ok[0..1], meta, options, mut w_max)?; false } catch { e => e is image.Error.Malformed })
+    // Duplicate scan component rejected
+    let meta_base = Metadata { w: 8, h: 8, max_h: 1, max_v: 1, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 1, progressive: false }
+    let base_comp: Vec<Component> = [Component { id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [1; 64], quant_latched: true, coeffs: [], plane: Vec.filled<u8>(64, 0u8) }]
+    assert (try { decode_scan(data[0..4], mut base_comp, dc[0..1], ac[0..1], Scan { components: [ScanComponent { index: 0, dc: 0, ac: 0 }, ScanComponent { index: 0, dc: 0, ac: 0 }], ss: 0, se: 63, ah: 0, al: 0 }, seg_ok[0..1], meta_base, options, mut w0)?; false } catch { e => e is image.Error.Malformed })
+    // Positive control: unbuilt AC table reaches ac_first and rejects band overrun, then succeeds in-band.
+    assert (try { decode_scan(data[0..4], mut one_comp, dc[0..1], ac[0..1], Scan { components: [ScanComponent { index: 0, dc: 0, ac: 0 }], ss: 1, se: 3, ah: 0, al: 0 }, seg_ok[0..1], meta, options, mut w0)?; false } catch { e => e is image.Error.Malformed })
+    let w_ok: u64 = 0
+    decode_scan(data[0..4], mut one_comp, dc[0..1], ac[0..1], Scan { components: [ScanComponent { index: 0, dc: 0, ac: 0 }], ss: 1, se: 4, ah: 0, al: 0 }, seg_ok[0..1], meta, options, mut w_ok)?
+    assert one_comp[0].coeffs[ZIGZAG[4].to_u64()] == 1i16 && w_ok == 4u64
+}
+
+test "IDCT range limit matches all wrapped entries" {
+    for index in 0..1024i64 {
+        let expected = if index < 128 { (index + 128).to_u8() } else if index < 512 { 255 } else if index < 896 { 0 } else { (index - 896).to_u8() }
+        assert sample(index) == expected
+        assert sample(index - 1024) == expected
+    }
+}
+
+test "two by two IDCT matches libjpeg chroma" {
+    let coeffs = [0i16; 64]
+    coeffs[0] = -1
+    coeffs[1] = 1
+    coeffs[8] = -1
+    let quant = [7u16; 64]
+    let reduced: Vec<u8> = Vec.with_capacity_u8(4)
+    for _ in 0..4 { reduced.push(0) }
+    idct_block_q32(coeffs, 0, widen_quant(quant), 2, .Scalar, mut reduced, 2, 0, 0)
+    assert reduced[0] == 127 && reduced[1] == 126 && reduced[2] == 129 && reduced[3] == 127
+}
+
+test "scaled IDCTs preserve a DC-only block" {
+    let coeffs = [0i16; 64]
+    coeffs[0] = -69
+    let quant = [6u16; 64]
+    let full: Vec<u8> = Vec.with_capacity_u8(64)
+    for _ in 0..64 { full.push(0) }
+    let reduced: Vec<u8> = Vec.with_capacity_u8(1)
+    reduced.push(0)
+    idct_block_q32(coeffs, 0, widen_quant(quant), 8, .Scalar, mut full, 8, 0, 0)
+    idct_block_q32(coeffs, 0, widen_quant(quant), 1, .Scalar, mut reduced, 1, 0, 0)
+    assert sample(descale(-414, 5)) == 115
+    assert sample(descale(-1656, 5)) == 76
+    assert full[0] == reduced[0]
+}
+test "IDCT early exits cover zero quantizers and extreme coefficients" {
+    for index in [1u32, 63] {
+        let coeffs = [0i16; 64]
+        coeffs[0] = 30000
+        coeffs[index] = 1
+        let quant = [6u16; 64]
+        quant[index] = 0
+        let plane: Vec<u8> = Vec.filled(64, 0)
+        let q32 = widen_quant(quant)
+        idct8(coeffs, 0, q32, .Scalar, mut plane, 8, 0, 0)
+        for pixel in plane { assert pixel == 100 }
+    }
+    let coeffs = [0i16; 64]
+    coeffs[0] = -32768
+    coeffs[63] = -32768
+    let quant = [65535u16; 64]
+    let plane: Vec<u8> = Vec.filled(64, 0)
+    let q32 = widen_quant(quant)
+    idct8(coeffs, 0, q32, .Scalar, mut plane, 8, 0, 0)
+    assert plane.len() == 64
+}
+
+test "JPEG DC shortcuts use the packed range at each scale" {
+    let coeffs = [0i16; 64]
+    coeffs[0] = -1024
+    let quant = [1u16; 64]
+    let plane: Vec<u8> = Vec.filled(64, 99)
+    quant[0] = 5
+    idct_block_q32(coeffs, 0, widen_quant(quant), 8, .Scalar, mut plane, 8, 0, 0)
+    assert plane[0] == 255
+    idct_block_q32(coeffs, 0, widen_quant(quant), 8, .Pillow, mut plane, 8, 0, 0)
+    assert plane[0] == 0
+    quant[0] = 12
+    idct_block_q32(coeffs, 0, widen_quant(quant), 8, .Pillow, mut plane, 8, 0, 0)
+    assert plane[0] == 255
+    idct_block_q32(coeffs, 0, widen_quant(quant), 4, .Pillow, mut plane, 8, 0, 0)
+    assert plane[0] == 255
+    idct_block_q32(coeffs, 0, widen_quant(quant), 2, .Pillow, mut plane, 8, 0, 0)
+    assert plane[0] == 0
+}
+
+test "idct8 row-0 and top-4 vector shortcuts match full 8x8 butterfly bit-for-bit" {
+    let quant = [0u16; 64]
+    for i in 0..64u32 { quant[i] = (3 + (i * 7) % 61).to_u16() }
+    let q32 = widen_quant(quant)
+    for conv in [image.JpegConversion.Pillow, image.JpegConversion.Scalar] {
+        // Row-0 only (horizontal gradient)
+        let row0_only = [0i16; 64]
+        for x in 0..8u32 { row0_only[x] = (x.to_i32() * 43 - 120).to_i16() }
+        let p_fast: Vec<u8> = Vec.filled(64, 0)
+        let p_full: Vec<u8> = Vec.filled(64, 0)
+        idct8(row0_only, 0, q32, conv, mut p_fast, 8, 0, 0)
+        idct8_full(row0_only, 0, q32, conv, mut p_full, 8, 0, 0)
+        assert std.bytes.eq(p_fast, p_full)
+
+        // Top-4 rows only (rows 4..7 zero)
+        let top4 = [0i16; 64]
+        for i in 0..32u32 { top4[i] = ((i.to_i32() * 71 - 500) ^ (i.to_i32() * 13)).to_i16() }
+        let t_fast: Vec<u8> = Vec.filled(64, 0)
+        let t_full: Vec<u8> = Vec.filled(64, 0)
+        idct8(top4, 0, q32, conv, mut t_fast, 8, 0, 0)
+        idct8_full(top4, 0, q32, conv, mut t_full, 8, 0, 0)
+        assert std.bytes.eq(t_fast, t_full)
+    }
+}
+
+test "scan count is capped at 64" {
+    assert scan_count_allowed(64)
+    assert !scan_count_allowed(65)
+}
+
+test "fused two by two YCC rendering matches the generic sampler" {
+    for vertical in [true, false] {
+        let w = 5u32
+        let h = 3u32
+        let down_w = 3u32
+        let down_h = if vertical { 2u32 } else { 3u32 }
+        let y_plane: Vec<u8> = []
+        for i in 0..w * h { y_plane.push((30 + i * 9).to_u8()) }
+        let cb_plane: Vec<u8> = []
+        let cr_plane: Vec<u8> = []
+        for i in 0..down_w * down_h {
+            cb_plane.push((40 + i * 17).to_u8())
+            cr_plane.push((180 - i * 11).to_u8())
+        }
+        if vertical {
+            cb_plane[0] = 128
+            cb_plane[1] = 128
+            cb_plane[3] = 119
+            cb_plane[4] = 128
+        } else {
+            cb_plane[0] = 126
+            cb_plane[1] = 128
+        }
+        let components: Vec<Component> = [
+            Component { id: 1, h: 2, v: 2, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move y_plane },
+            Component { id: 2, h: 1, v: if vertical { 1 } else { 2 }, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move cb_plane },
+            Component { id: 3, h: 1, v: if vertical { 1 } else { 2 }, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move cr_plane },
+        ]
+        let plans: Vec<SamplePlan> = [
+            SamplePlan { stride: w.to_u64(), down_w: w, down_h: h, hr: 1, vr: 1, fancy: true },
+            SamplePlan { stride: down_w.to_u64(), down_w, down_h, hr: 2, vr: if vertical { 2 } else { 1 }, fancy: true },
+            SamplePlan { stride: down_w.to_u64(), down_w, down_h, hr: 2, vr: if vertical { 2 } else { 1 }, fancy: true },
+        ]
+        let meta = Metadata { w, h, max_h: 2, max_v: 2, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 0, progressive: false }
+        let actual = render_ycc(components, plans, meta)
+        for y in 0..h {
+            for x in 0..w {
+                let at = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+                let y0 = sample_with_plan(components[0], plans[0], x, y).to_i32()
+                let cb = sample_with_plan(components[1], plans[1], x, y).to_i32()
+                let cr = sample_with_plan(components[2], plans[2], x, y).to_i32()
+                let (red, green, blue) = ycc_rgb(y0, cb, cr)
+                assert actual.pixels[at] == red && actual.pixels[at + 1] == green && actual.pixels[at + 2] == blue && actual.pixels[at + 3] == 255
+            }
+        }
+    }
+}
+
+test "direct full-size YCC rendering matches the generic sampler" {
+    let w = 5u32
+    let h = 3u32
+    let y_plane: Vec<u8> = []
+    let cb_plane: Vec<u8> = []
+    let cr_plane: Vec<u8> = []
+    for i in 0..w * h {
+        y_plane.push((30 + i * 9).to_u8())
+        cb_plane.push((126 + i * 3).to_u8())
+        cr_plane.push((180 - i * 5).to_u8())
+    }
+    let components: Vec<Component> = [
+        Component { id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move y_plane },
+        Component { id: 2, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move cb_plane },
+        Component { id: 3, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move cr_plane },
+    ]
+    let plans: Vec<SamplePlan> = [
+        SamplePlan { stride: w.to_u64(), down_w: w, down_h: h, hr: 1, vr: 1, fancy: true },
+        SamplePlan { stride: w.to_u64(), down_w: w, down_h: h, hr: 1, vr: 1, fancy: true },
+        SamplePlan { stride: w.to_u64(), down_w: w, down_h: h, hr: 1, vr: 1, fancy: true },
+    ]
+    let meta = Metadata { w, h, max_h: 1, max_v: 1, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 0, progressive: false }
+    let actual = render_ycc(components, plans, meta)
+    for y in 0..h {
+        for x in 0..w {
+            let at = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+            let y0 = sample_with_plan(components[0], plans[0], x, y).to_i32()
+            let cb = sample_with_plan(components[1], plans[1], x, y).to_i32()
+            let cr = sample_with_plan(components[2], plans[2], x, y).to_i32()
+            let (red, green, blue) = ycc_rgb(y0, cb, cr)
+            assert actual.pixels[at] == red && actual.pixels[at + 1] == green && actual.pixels[at + 2] == blue && actual.pixels[at + 3] == 255
+        }
+    }
+}
+
+test "wide 16-pixel 4:2:0, 4:2:2, 4:4:4, and grayscale SIMD paths match scalar reference across odd edges" {
+    for w in [1u32, 2, 3, 4, 7, 8, 9, 16, 17, 18, 19, 20, 21, 35, 38] {
+        for h in [1u32, 2, 3, 5, 9] {
+            for mode in [0u32, 1, 2] {
+                let double = mode != 2
+                let vertical = mode == 0
+                let down_w = if double { (w + 1) / 2 } else { w }
+                let down_h = if vertical { (h + 1) / 2 } else { h }
+                let y_plane: Vec<u8> = []
+                for i in 0..w * h { y_plane.push(((i * 37 + 19) & 255).to_u8()) }
+                let cb_plane: Vec<u8> = []
+                let cr_plane: Vec<u8> = []
+                for i in 0..down_w * down_h {
+                    cb_plane.push(((i * 53 + 11) & 255).to_u8())
+                    cr_plane.push(((241u32.wrapping_sub(i * 29)) & 255).to_u8())
+                }
+                if !double || down_w > 2 {
+                    let components: Vec<Component> = [
+                        Component { id: 1, h: if double { 2 } else { 1 }, v: if vertical { 2 } else { 1 }, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: y_plane.clone() },
+                        Component { id: 2, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: cb_plane },
+                        Component { id: 3, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: cr_plane },
+                    ]
+                    let plans: Vec<SamplePlan> = [
+                        SamplePlan { stride: w.to_u64(), down_w: w, down_h: h, hr: 1, vr: 1, fancy: true },
+                        SamplePlan { stride: down_w.to_u64(), down_w, down_h, hr: if double { 2 } else { 1 }, vr: if vertical { 2 } else { 1 }, fancy: true },
+                        SamplePlan { stride: down_w.to_u64(), down_w, down_h, hr: if double { 2 } else { 1 }, vr: if vertical { 2 } else { 1 }, fancy: true },
+                    ]
+                    let meta = Metadata { w, h, max_h: if double { 2 } else { 1 }, max_v: if vertical { 2 } else { 1 }, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 0, progressive: false }
+                    let actual = render_ycc(components, plans, meta)
+                    for y in 0..h {
+                        for x in 0..w {
+                            let at = (y.to_u64() * w.to_u64() + x.to_u64()) * 4
+                            let y0 = sample_with_plan(components[0], plans[0], x, y).to_i32()
+                            let cb = sample_with_plan(components[1], plans[1], x, y).to_i32()
+                            let cr = sample_with_plan(components[2], plans[2], x, y).to_i32()
+                            let (red, green, blue) = ycc_rgb(y0, cb, cr)
+                            assert actual.pixels[at] == red && actual.pixels[at + 1] == green && actual.pixels[at + 2] == blue && actual.pixels[at + 3] == 255
+                        }
+                    }
+                }
+                let gray_comp = Component { id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: true, coeffs: [], plane: move y_plane }
+                let gray_plan = SamplePlan { stride: w.to_u64(), down_w: w, down_h: h, hr: 1, vr: 1, fancy: true }
+                let gray_meta = Metadata { w, h, max_h: 1, max_v: 1, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 0, progressive: false }
+                let gray_pixels: Vec<u8> = []
+                render_gray_into(gray_comp, gray_plan, gray_meta, .Fresh, mut gray_pixels)
+                for i in 0..(w * h).to_u64() {
+                    let g = gray_comp.plane[i]
+                    assert gray_pixels[i * 4] == g
+                    assert gray_pixels[i * 4 + 1] == g
+                    assert gray_pixels[i * 4 + 2] == g
+                    assert gray_pixels[i * 4 + 3] == 255
+                }
+            }
+        }
+    }
+}
+
+test "component_scale and direct_sample handle zero and invalid dimensions" {
+    let comp_zero = Component { id: 1, h: 0, v: 0, tq: 0, actual_x: 0, actual_y: 0, alloc_x: 0, alloc_y: 0, quant: [0; 64], quant_latched: false, coeffs: [], plane: [] }
+    let meta_zero = Metadata { w: 0, h: 0, max_h: 0, max_v: 0, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 0, progressive: false }
+    assert component_scale(comp_zero, meta_zero, 0) == 1
+    assert component_scale(comp_zero, meta_zero, 3) == 1
+    assert component_scale(comp_zero, meta_zero, 16) == 1
+    assert component_scale(comp_zero, meta_zero, 4) == 4
+    let comp_ok = Component { id: 1, h: 1, v: 1, tq: 0, actual_x: 1, actual_y: 1, alloc_x: 1, alloc_y: 1, quant: [0; 64], quant_latched: false, coeffs: [], plane: [11u8, 22u8, 33u8, 44u8] }
+    let meta_ok = Metadata { w: 16, h: 16, max_h: 2, max_v: 2, restart_interval: 0, adobe_transform: 0, has_adobe: false, has_jfif: false, rgb_component_ids: false, scanned: 0, progressive: false }
+    assert component_scale(comp_ok, meta_ok, 4) == 8
+    assert component_scale(comp_ok, meta_ok, 16) == 1
+    assert direct_sample(comp_zero, 0, 0, 0, 0, 0) == 0
+    assert direct_sample(comp_ok, 0, 0, 0, 2, 2) == 0
+    assert direct_sample(comp_ok, 0, 0, 2, 0, 2) == 0
+    assert direct_sample(comp_ok, 1, 1, 2, 2, std.u64.MAX) == 0
+    assert direct_sample(comp_ok, 1, 1, 2, 2, 2) == 44
+}
+
+test "4:4:4 roundtrip stays unbiased across repeated saves" {
+    let swatches: [(u8, u8, u8); 10] = [
+        (200, 100, 50), (64, 140, 210), (180, 175, 170), (255, 0, 0), (0, 255, 0),
+        (0, 0, 255), (0, 0, 0), (128, 128, 128), (201, 201, 201), (255, 255, 255),
+    ]
+    let caps = image.Caps.default()
+    for q in [95u32, 100] {
+        for dim in [3u32, 8] {
+            for (r0, g0, b0) in swatches {
+                let px: Vec<u8> = []
+                for _ in 0..(dim * dim) { px.push_bytes([r0, g0, b0, 255]) }
+                let cur = image.Image { w: dim, h: dim, pixels: move px }
+                let first = [0u8, 0, 0]
+                for step in 0..10 {
+                    let jpg = image.jpeg_encode(cur, q)?
+                    cur = image.decode(jpg.view_of(), caps)?
+                    if step == 0 { first = [cur.pixels[0], cur.pixels[1], cur.pixels[2]] }
+                }
+                let orig = [r0, g0, b0]
+                let limit = if r0 == g0 && g0 == b0 { 0 } else { 2 }
+                for c in 0..3 {
+                    let drift = cur.pixels[c].to_i32() - first[c].to_i32()
+                    assert drift >= -1
+                    assert drift <= 1
+                    if q == 100 {
+                        let err = cur.pixels[c].to_i32() - orig[c].to_i32()
+                        assert err >= -limit
+                        assert err <= limit
+                    }
+                }
+            }
+        }
+    }
+    for v in 0..256 {
+        let g = v.to_u8()
+        assert rgb_ycc_direct(g, g, g) == (g, 128, 128)
+    }
+    let tile_px: Vec<u8> = []
+    for i in 0..64 {
+        tile_px.push_bytes([((i * 37) & 255).to_u8(), ((i * 73 + 19) & 255).to_u8(),
+            ((i * 113 + 7) & 255).to_u8(), ((i * 29) & 255).to_u8()])
+    }
+    let (yi, ui, vi) = ([0i32; 64], [0i32; 64], [0i32; 64])
+    let (ye, ue, ve) = ([0i32; 64], [0i32; 64], [0i32; 64])
+    tile_444_interior(tile_px.view_of(), 32, 0, mut yi, mut ui, mut vi)
+    tile_at(image.Image { w: 8, h: 8, pixels: move tile_px }, 0, 0, mut ye, mut ue, mut ve)
+    for i in 0..64 { assert (yi[i], ui[i], vi[i]) == (ye[i], ue[i], ve[i]) }
+}
+
+priv fn make_test_plane_comp(id: u8, h: u32, v: u32, ax: u32, ay: u32, cscale: u32,
+    seed: u32) -> Component {
+    let n = ax.to_u64() * ay.to_u64() * cscale.to_u64() * cscale.to_u64()
+    let plane: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { plane.push(((i * 37 + seed.to_u64() * 53 + 11) & 255).to_u8()) }
+    Component {
+        id, h, v, tq: 0, quant: [1; 64], quant_latched: true,
+        actual_x: ax, actual_y: ay, alloc_x: ax, alloc_y: ay, coeffs: [], plane,
+    }
+}
+
+test "scaled SIMD idct4/idct2 and DC fills match scalar reference across bounds" {
+    let base_q = [0i32; 64]
+    for i in 0..64 { base_q[i] = (3 + (i * 7) % 19).to_i32() }
+    for conv in [image.JpegConversion.Pillow, image.JpegConversion.Scalar] {
+        for case_id in 0..8u32 {
+            let coeffs = [0i16; 64]
+            let quant = base_q
+            if case_id == 0 {
+                for i in 0..64 { coeffs[i] = (((i * 29 + 13) % 97).to_i32() - 48).to_i16() }
+            } else if case_id == 1 {
+                // Stays within |w| <= 16383 (including ignored col 4) in both idct4 and idct2.
+                for i in 0..64 { coeffs[i] = (((i * 53 + 7) % 151).to_i32() - 75).to_i16() }
+                coeffs[4] = 200
+                coeffs[32] = -300
+            } else if case_id == 2 {
+                // SIMD-resident (w = 12000) and folds under .Scalar in both idct4 and idct2.
+                quant = [1; 64]
+                coeffs[0] = 3000
+                coeffs[1] = 3000
+            } else if case_id == 3 {
+                quant = [1; 64]
+                coeffs[0] = -8193
+                coeffs[9] = 8192
+            } else if case_id == 4 {
+                // Col-0-only block: passes |v| <= 8191, hits w1[0] = 155801 (wraps << 14 in i32).
+                quant = [1; 64]
+                for (idx, val) in [(0u64, 8191i16), (8, 8191), (16, -8191), (24, -8191),
+                    (40, 8191), (48, 8191), (56, -8191)] {
+                    coeffs[idx] = val
+                }
+            } else if case_id == 5 {
+                // Wrapped i32 product is 0, so only the quantizer range guard catches it.
+                quant[9] = 1_073_741_824
+                coeffs[9] = 4
+            } else if case_id == 6 {
+                quant[0] = 12
+                quant[1] = 0
+                coeffs[0] = -1024
+                coeffs[1] = 99
+            } else {
+                quant[0] = 1
+                quant[8] = 1
+                coeffs[0] = 500
+                coeffs[8] = -250
+            }
+            let base: u64 = if case_id == 1 || case_id == 4 { 64 } else { 0 }
+            let buf = [7i16; 128]
+            for i in 0..64 { buf[base + i] = coeffs[i] }
+            let fast4 = [0xa5u8; 24]
+            let ref4 = [0xa5u8; 24]
+            idct4_slice(buf, base, quant, conv, mut fast4, 2, 5)
+            idct4_slice_scalar(buf, base, quant, conv, mut ref4, 2, 5)
+            assert fast4 == ref4
+            assert fast4[0] == 0xa5
+            assert fast4[1] == 0xa5
+            let fast2 = [0xa5u8; 10]
+            let ref2 = [0xa5u8; 10]
+            idct2_slice(buf, base, quant, conv, mut fast2, 1, 4)
+            idct2_slice_scalar(buf, base, quant, conv, mut ref2, 1, 4)
+            assert fast2 == ref2
+            assert fast2[0] == 0xa5
+        }
+        for dc in [-1024i16, -69, 0, 127, 2000] {
+            let coeffs = [0i16; 64]
+            coeffs[0] = dc
+            let quant = [12i32; 64]
+            let f4 = [0u8; 16]
+            let r4 = [0u8; 16]
+            fill_dc4(dc, quant[0], conv, mut f4, 0, 4)
+            idct4_slice_scalar(coeffs, 0, quant, conv, mut r4, 0, 4)
+            assert f4 == r4
+            let f2 = [0u8; 4]
+            let r2 = [0u8; 4]
+            fill_dc2(dc, quant[0], conv, mut f2, 0, 2)
+            idct2_slice_scalar(coeffs, 0, quant, conv, mut r2, 0, 2)
+            assert f2 == r2
+        }
+    }
+}
+
+test "scaled render matches render_generic_dst and selects fast row paths" {
+    let layouts = [(2u32, 2u32, 3u32, 21u32), (2, 1, 3, 21), (1, 1, 3, 21), (1, 1, 1, 21),
+        (4, 4, 3, 7)]
+    for (mh, mv, nc, h) in layouts {
+        let meta = Metadata {
+            w: 37, h, max_h: mh, max_v: mv, restart_interval: 0, adobe_transform: 0,
+            has_adobe: false, has_jfif: true, rgb_component_ids: false, scanned: 0,
+            progressive: false,
+        }
+        let mcu_x = ceil_div(meta.w, mh * 8)
+        let mcu_y = ceil_div(meta.h, mv * 8)
+        for scale in [1u32, 2, 4] {
+            let comps: Vec<Component> = []
+            for ci in 0..nc {
+                let (ch, cv) = if ci == 0 { (mh, mv) } else { (1u32, 1u32) }
+                let probe = make_test_plane_comp(ci.to_u8() + 1, ch, cv, 1, 1, 1, 0)
+                let cs = component_scale(probe, meta, scale)
+                comps.push(make_test_plane_comp(ci.to_u8() + 1, ch, cv, mcu_x * ch, mcu_y * cv,
+                    cs, ci + scale))
+            }
+            let plans: Vec<SamplePlan> = []
+            for c in comps { plans.push(sample_plan(c, meta, scale)?) }
+            let out_w = scaled_dimension(meta.w, scale)?
+            let out_h = scaled_dimension(meta.h, scale)?
+            let out_meta = meta
+            out_meta.w = out_w
+            out_meta.h = out_h
+            let want_path: RenderPath = if nc == 1 { .Gray }
+                else if mh == 2 && mv == 1 && scale == 1 { .Generic }
+                else if mh == 4 && scale == 4 { .Ycc420 }
+                else { .Ycc }
+            assert select_render_path(plans.view_of(), out_meta) == want_path
+            let expected: Vec<u8> = Vec.filled(out_w.to_u64() * out_h.to_u64() * 4, 0)
+            let exp_dst = expected.view_of_mut()
+            render_generic_dst(comps.view_of(), plans.view_of(), meta, out_w, out_h, 127,
+                mut exp_dst)
+            let got = render(mut comps, meta, image.JpegOptions { scale, conversion: .Pillow })?
+            assert got.w == out_w
+            assert got.h == out_h
+            assert got.pixels == expected
+        }
+    }
+}
+
+test "scaled baseline 4:2:0 decode matches DRI fallback across scales" {
+    let w: u32 = 37
+    let h: u32 = 21
+    let raw: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            if x < 16 && y < 16 {
+                raw.push_bytes([180u8, 90, 210, 255])
+            } else {
+                raw.push_bytes([
+                    ((x * 37 + y * 73 + (x ^ y) * 19) & 255).to_u8(),
+                    ((x * 91 + y * 29 + 17) & 255).to_u8(),
+                    ((x * 13 + y * 113 + 41) & 255).to_u8(),
+                    255,
+                ])
+            }
+        }
+    }
+    let enc = image.jpeg_encode_420(image.Image { w, h, pixels: move raw }, 90)?
+    assert enc.len() >= 2
+    assert enc[0] == 0xff
+    assert enc[1] == 0xd8
+    // DRI 0xffff keeps a single scan segment while routing around decode_baseline_3.
+    let with_dri: Vec<u8> = Vec.with_capacity(enc.len() + 6)
+    with_dri.push_bytes([0xffu8, 0xd8, 0xff, 0xdd, 0x00, 0x04, 0xff, 0xff])
+    with_dri.push_bytes(enc.view_of()[2..])
+    let caps = image.Caps.default()
+    for conv in [image.JpegConversion.Pillow, image.JpegConversion.Scalar] {
+        for scale in [1u32, 2, 4] {
+            let options = image.JpegOptions { scale, conversion: conv }
+            let fast = image.jpeg_decode_with(enc.view_of(), caps, options)?
+            let slow = image.jpeg_decode_with(with_dri.view_of(), caps, options)?
+            assert fast.w == slow.w
+            assert fast.h == slow.h
+            assert fast.pixels == slow.pixels
+        }
+    }
+}

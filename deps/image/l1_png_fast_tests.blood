@@ -1,0 +1,877 @@
+namespace image.tests
+
+priv fn l1_rgba_pixels(w: u32, h: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            pixels.push((x * 37 + y * 11 + 3).to_u8())
+            pixels.push((x * 5 + y * 13 + 71).to_u8())
+            pixels.push((x * 17 + y * 29 + 80).to_u8())
+            pixels.push((x * 7 + y * 23 + 55).to_u8())
+        }
+    }
+    pixels
+}
+
+priv fn filter_rgb_from_rgba(rgba: [u8], w: u32, h: u32, filter: u8) -> Vec<u8> {
+    let wu = w.to_u64()
+    let row = wu * 4
+    let raw: Vec<u8> = Vec.with_capacity_u8(h.to_u64() * (wu * 3 + 1))
+    for y in 0..h.to_u64() {
+        raw.push(filter)
+        for x in 0..wu {
+            let idx = y * row + x * 4
+            for ch in 0..3u64 {
+                let left = if x > 0 { rgba[idx - 4 + ch].to_i32() } else { 0i32 }
+                let up = if y > 0 { rgba[idx - row + ch].to_i32() } else { 0i32 }
+                let diag = if x > 0 && y > 0 { rgba[idx - row - 4 + ch].to_i32() } else { 0i32 }
+                raw.push(rgba[idx + ch].wrapping_sub(w3_predict_ref(filter, left, up, diag)))
+            }
+        }
+    }
+    raw
+}
+
+priv fn l1_photo(w: u32, h: u32, opaque: bool, seed0: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    let rng: std.rand.Rng = std.rand.seeded(seed0.to_u64())
+    for y in 0..h {
+        for x in 0..w {
+            let word: u64 = rng.next()
+            let n0 = ((word >> 56) & 7).to_u32()
+            let n1 = ((word >> 48) & 7).to_u32()
+            let n2 = ((word >> 40) & 7).to_u32()
+            let n3 = ((word >> 32) & 3).to_u32()
+            let r = (x * 8 + y * 8 + n0) & 255
+            let g = (x * 8 + y * 16 + 32 + n1) & 255
+            let b = (x * 16 + y * 8 + 96 + n2) & 255
+            let a = if opaque { 255u32 } else { 160 + ((x * 2 + y * 3 + n3) & 63) }
+            pixels.push(r.to_u8())
+            pixels.push(g.to_u8())
+            pixels.push(b.to_u8())
+            pixels.push(a.to_u8())
+        }
+    }
+    pixels
+}
+
+priv fn l1_gradient(w: u32, h: u32, opaque: bool) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    let wf = if w > 1 { w - 1 } else { 1u32 }
+    let hf = if h > 1 { h - 1 } else { 1u32 }
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x * 255 / wf
+            let fy = y * 255 / hf
+            pixels.push(fx.to_u8())
+            pixels.push(((fx + fy) >> 1).to_u8())
+            pixels.push(fy.to_u8())
+            pixels.push(if opaque { 255u8 } else { (200 + ((x + y) & 31)).to_u8() })
+        }
+    }
+    pixels
+}
+
+test "L1 entropy canonical handles empty, single, two, skewed and full alphabets" {
+    let .Some(empty_codes) = image.entropy.canonical([0u32; 16], 15) else { assert false; return }
+    match empty_codes.single {
+        .Some(v) => assert v == 0u32,
+        .None => assert false,
+    }
+    assert empty_codes.words[0] == 0u32
+
+    let one_freq = [0u32; 32]
+    one_freq[7] = 41
+    let .Some(one) = image.entropy.canonical(one_freq, 15) else { assert false; return }
+    match one.single {
+        .Some(v) => assert v == 7u32,
+        .None => assert false,
+    }
+    assert one.words[7] == 0u32
+
+    let two_freq = [0u32; 16]
+    two_freq[3] = 1
+    two_freq[9] = 1
+    let .Some(two) = image.entropy.canonical(two_freq, 15) else { assert false; return }
+    match two.single {
+        .Some(_) => assert false,
+        .None => (),
+    }
+    assert two.words[3] == 1u32
+    assert two.words[9] == 17u32
+    assert two.words[0] == 0u32
+
+    let skew = [0u32; 20]
+    let a: u32 = 1
+    let b: u32 = 1
+    skew[0] = 1
+    skew[1] = 1
+    for i in 2..20u64 {
+        let next = a + b
+        skew[i] = next
+        a = b
+        b = next
+    }
+    let limit = 5u32
+    let .Some(skewed) = image.entropy.canonical(skew, limit) else { assert false; return }
+    let kraft: u32 = 0
+    for i in 0..20u64 {
+        let bits = skewed.words[i] & 15
+        assert bits >= 1 && bits <= limit
+        let code = skewed.words[i] >> 4
+        assert code < (1u32 << bits)
+        kraft += 1u32 << (limit - bits)
+    }
+    assert kraft == (1u32 << limit)
+
+    let full = [1u32; 280]
+    let .Some(wide) = image.entropy.canonical(full, 15) else { assert false; return }
+    let wide_kraft: u32 = 0
+    for i in 0..280u64 {
+        let bits = wide.words[i] & 15
+        assert bits >= 1 && bits <= 15
+        assert (wide.words[i] >> 4) < (1u32 << bits)
+        wide_kraft += 1u32 << (15 - bits)
+    }
+    assert wide_kraft == (1u32 << 15)
+}
+
+test "L1 PNG RGBA four-byte filters reconstruct exactly across widths" {
+    let widths = [1u32, 2, 3, 4, 5, 7, 8, 15, 16, 17, 33]
+    for w in widths {
+        let pixels = l1_rgba_pixels(w, 3)
+        for filter in 0..5u8 {
+            let encoded = w3_build_png(w, 3, 8, 6, pixels.view_of(), [filter], b"", b"")
+            let decoded = image.decode(encoded.view_of(), image.Caps.default())?
+            assert decoded.w == w && decoded.h == 3
+            assert std.bytes.eq(decoded.pixels, pixels)
+        }
+    }
+}
+
+test "L1 PNG photo and gradient roundtrip bit exact" {
+    let w = 1024u32
+    let h = 1024u32
+    let photo_pixels = l1_photo(w, h, false, 12345u32)
+    let photo = image.Image { w, h, pixels: photo_pixels.clone() }
+    let encoded = image.png_encode(photo)?
+    assert encoded.len() < photo_pixels.len()
+    let decoded = image.decode(encoded.view_of(), image.Caps.default())?
+    assert decoded.w == w && decoded.h == h
+    assert std.bytes.eq(decoded.pixels, photo_pixels)
+
+    let gradient_pixels = l1_gradient(w, h, false)
+    let gradient = image.Image { w, h, pixels: gradient_pixels.clone() }
+    let encoded_gradient = image.png_encode(gradient)?
+    assert encoded_gradient.len() < gradient_pixels.len()
+    let decoded_gradient = image.decode(encoded_gradient.view_of(), image.Caps.default())?
+    assert std.bytes.eq(decoded_gradient.pixels, gradient_pixels)
+
+    let widths = [1u32, 2, 3, 4, 5, 15, 16, 17, 33]
+    for width in widths {
+        let opaque = l1_photo(width, 3, true, 987u32)
+        let img = image.Image { w: width, h: 3, pixels: opaque.clone() }
+        let png = image.png_encode(img)?
+        let out = image.decode(png.view_of(), image.Caps.default())?
+        assert std.bytes.eq(out.pixels, opaque)
+        let alpha = l1_photo(width, 3, false, 321u32)
+        let img2 = image.Image { w: width, h: 3, pixels: alpha.clone() }
+        let png2 = image.png_encode(img2)?
+        let out2 = image.decode(png2.view_of(), image.Caps.default())?
+        assert std.bytes.eq(out2.pixels, alpha)
+    }
+}
+
+test "L1 PNG stored blocks and small residual streams decode exactly" {
+    let large: Vec<u8> = std.rand.stream_bytes(0x51f1_9a3du64, 70_000)
+    let stored = image.png.compress_rows(large.clone())
+    assert stored.len() > large.len()
+    let stored_fast = image.png.inflate_rows(stored.view_of(), large.len(), 8)?
+    assert std.bytes.eq(stored_fast, large)
+    let stored_std = std.compress.deflate.inflate_zlib(stored.view_of(), std.compress.deflate.Options.default())?
+    assert std.bytes.eq(stored_std, large)
+
+    let small: Vec<u8> = Vec.filled(4096, 0)
+    let small_rng: std.rand.Rng = std.rand.seeded(0x1234_5678u64)
+    for i in 0..small.len() {
+        small[i] = (small_rng.next() >> 56).to_u8() & 27
+    }
+    let packed = image.png.compress_rows(small.clone())
+    assert packed.len() < small.len()
+    assert packed[0] == 0x78u8 && packed[1] == 0x01u8
+    let small_fast = image.png.inflate_rows(packed.view_of(), small.len(), 4)?
+    assert std.bytes.eq(small_fast, small)
+    let small_std = std.compress.deflate.inflate_zlib(packed.view_of(), std.compress.deflate.Options.default())?
+    assert std.bytes.eq(small_std, small)
+    let last = packed.len() - 1
+    packed[last] = packed[last] ^ (1)
+    assert (try image.png.inflate_rows(packed.view_of(), small.len(), 4)) is .Err(.Malformed)
+}
+
+priv fn l1_canonical_png(pixels: [u8], w: u32, h: u32, rgb: bool) -> Vec<u8> {
+    let row = w.to_u64() * 4
+    let stride = 1 + w.to_u64() * (if rgb { 3 } else { 4 })
+    let raw: Vec<u8> = Vec.filled(stride * h.to_u64(), 0)
+    for y in 0..h.to_u64() {
+        let start = y * row
+        let top = if y == 0 { 0 } else { start - row }
+        let dst = raw.slice_mut(y * stride, (y + 1) * stride)
+        image.png.filter_row(pixels[start..start + row], pixels[top..start], rgb, mut dst)
+    }
+    let compressed = image.png.compress_rows(move raw)
+    make_test_png(w, h, 8u8, if rgb { 2u8 } else { 6u8 }, 0u8, b"", compressed.view_of())
+}
+
+priv fn l1_stripe_image(w: u32, h: u32, period: u32, phase: u32) -> Vec<u8> {
+    let stripe: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    let rng: std.rand.Rng = std.rand.seeded(0x55aa_1234u64)
+    for y in 0..h {
+        let noisy = (y % period) == phase
+        for _ in 0..w {
+            if noisy {
+                let word: u64 = rng.next()
+                stripe.push((word >> 56).to_u8())
+                stripe.push((word >> 48).to_u8())
+                stripe.push((word >> 40).to_u8())
+                stripe.push(255u8)
+            } else {
+                stripe.push(0x20u8); stripe.push(0x20u8); stripe.push(0x20u8); stripe.push(255u8)
+            }
+        }
+    }
+    stripe
+}
+
+test "L1 PNG general inflater handles fixed, dynamic, overlaps, and corrupt streams" {
+    // 1. Overlapping match copies (dist 1..=8) and high-entropy single-symbol block
+    for dist in 1u64..9u64 {
+        let raw: Vec<u8> = Vec.with_capacity_u8(1024)
+        for i in 0..dist { raw.push((0x41u64 + i).to_u8()) }
+        for i in dist..1024u64 { raw.push(raw[i - dist]) }
+        let z = std.compress.deflate.deflate_zlib(raw.view_of())
+        let got = image.png.inflate_rows(z.view_of(), raw.len(), 64)?
+        assert std.bytes.eq(got, raw)
+    }
+
+    // 2. Maximum distance 32768 and length 258
+    let big: Vec<u8> = Vec.filled(40_000, 0)
+    let big_rng: std.rand.Rng = std.rand.seeded(0x2468_ace1u64)
+    for i in 0..32_768u64 {
+        big[i] = (big_rng.next() >> 56).to_u8()
+    }
+    for i in 0..258u64 { big[32_768 + i] = big[i] }
+    for i in 258..516u64 { big[32_768 + i] = big[i - 258] }
+    let zbig = std.compress.deflate.deflate_zlib(big.view_of())
+    let got_big = image.png.inflate_rows(zbig.view_of(), big.len(), 128)?
+    assert std.bytes.eq(got_big, big)
+
+    // 3. Skewed (2/3-sym multi-symbol) stream with dynamic DEFLATE
+    let skewed: Vec<u8> = Vec.filled(20_000, 0)
+    let skewed_rng: std.rand.Rng = std.rand.seeded(0x9e37_79b9u64)
+    for i in 0..skewed.len() {
+        let r = (skewed_rng.next() >> 56).to_u8()
+        skewed[i] = if r < 140 { 0 } else if r < 200 { 1 } else if r < 230 { 255 } else { (r & 15).wrapping_sub(8) }
+    }
+    let zskew = std.compress.deflate.deflate_zlib(skewed.view_of())
+    let got_skew = image.png.inflate_rows(zskew.view_of(), skewed.len(), 128)?
+    assert std.bytes.eq(got_skew, skewed)
+
+    // 4. Fixed-Huffman single-byte and multi-byte streams (BFINAL=1, BTYPE=01)
+    let fixed: Vec<u8> = [0x78u8, 0x9cu8, 0xf3u8, 0x48u8, 0xcdu8, 0xc9u8, 0xc9u8, 0x07u8, 0x00u8, 0x05u8, 0x8cu8, 0x01u8, 0xf5u8]
+    let got_fix = image.png.inflate_rows(fixed.view_of(), 5, 8)?
+    assert std.bytes.eq(got_fix, b"Hello")
+    let trailing = fixed.clone()
+    trailing.push(0)
+    assert std.bytes.eq(image.png.inflate_rows(trailing, 5, 8)?, got_fix)
+
+    // 5. Malformed inputs: bad FCHECK, FDICT, reserved BTYPE=3, truncated, wrong length, bad Adler-32
+    let bad_fcheck: Vec<u8> = [0x78u8, 0x02u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    assert (try image.png.inflate_rows(bad_fcheck.view_of(), 0, 8)) is .Err(.Malformed)
+
+    let fdict: Vec<u8> = [0x78u8, 0xbbu8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    assert (try image.png.inflate_rows(fdict.view_of(), 0, 8)) is .Err(.Unsupported)
+
+    let btype3: Vec<u8> = [0x78u8, 0x9cu8, 0x07u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+    assert (try image.png.inflate_rows(btype3.view_of(), 0, 8)) is .Err(.Malformed)
+    assert (try image.png.inflate_rows(fixed.view_of()[0..10], 5, 8)) is .Err(.Malformed)
+    assert (try image.png.inflate_rows(fixed.view_of(), 4, 8)) is .Err(.Malformed)
+
+    let bad_adler = fixed.clone()
+    bad_adler[12] = bad_adler[12] ^ (1u8)
+    assert (try image.png.inflate_rows(bad_adler.view_of(), 5, 8)) is .Err(.Malformed)
+}
+
+test "L1 PNG inflate_rows rejects oversized expansion before allocating" {
+    let huge = 1u64 << 50
+    // Truncated 1-byte dynamic block header with valid zlib header (78 01).
+    let trunc_dyn: [u8; 7] = [0x78u8, 0x01, 0x05, 0x00, 0x00, 0x00, 0x01]
+    let umax = 0xffff_ffff_ffff_ffffu64
+
+    for expected in [65536u64, 100, huge, umax] {
+        assert (try image.png.inflate_rows(trunc_dyn, expected, 8)) is .Err(.Malformed)
+    }
+    // Direct public bare-helper bounds guards (blocks == 0, blocks overflow, npix overflow).
+    let s4: [u8; 4] = [0u8; 4]
+    let d4: [u8; 4] = [0u8; 4]
+    image.png.filter_rgb_bulk0(s4, mut d4, 0)
+    image.png.filter_rgb_bulk_sub(s4, s4, mut d4, umax)
+    image.png.filter_rgb_bulk_avg(s4, s4, s4, mut d4, 0)
+    image.png.filter_rgb_bulk_paeth(s4, s4, s4, s4, mut d4, umax)
+    image.png_expand_rgb_to_rgba_inplace(mut d4, umax)
+
+    // 4-byte dynamic header matching the literal-only fast path's HCLEN peek (0x0001_e005 >> 3 == 15 << 10).
+    let match_dyn: [u8; 10] = [0x78u8, 0x01, 0x05, 0xe0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01]
+    assert (try image.png.inflate_rows(match_dyn, huge, 8)) is .Err(.Malformed)
+
+    // FCHECK and FDICT errors take precedence over the expansion limit.
+    let fdict_huge: [u8; 6] = [0x78u8, 0xbb, 0x00, 0x00, 0x00, 0x01]
+    assert (try image.png.inflate_rows(fdict_huge, huge, 8)) is .Err(.Unsupported)
+
+    let bad_fdict: [u8; 6] = [0x78u8, 0xbc, 0x00, 0x00, 0x00, 0x01]
+    assert (try image.png.inflate_rows(bad_fdict, huge, 8)) is .Err(.Malformed)
+}
+
+test "L1 PNG 1-byte IDAT split, RGB all filters, invalid filter, and large CRC reject" {
+    let w: u32 = 19
+    let h: u32 = 5
+    let px = l1_rgba_pixels(w, h)
+    for i in 0..(w * h).to_u64() { px[i * 4 + 3] = 255u8 }
+    for filter in 0u8..5u8 {
+        let raw = filter_rgb_from_rgba(px.view_of(), w, h, filter)
+        let z = std.compress.deflate.deflate_zlib(raw.view_of())
+        let png = start_png(PngHeader { w, h, color: 2 })
+        for i in 0..z.len() { chunk(mut png, b"IDAT", z.view_of()[i..i + 1]) }
+        chunk(mut png, b"IEND", b"")
+        let caps = image.Caps { max_chunks: 4096 }
+        let dec = image.decode(png.view_of(), caps)?
+        assert dec.w == w && dec.h == h
+        assert std.bytes.eq(dec.pixels, px)
+
+        // Nonmatching white tRNS forces the separate in-place RGB unfilter kernels (incl. Average/Paeth).
+        if filter == 3u8 || filter == 4u8 {
+            let png_trns = start_png(PngHeader { w, h, color: 2 })
+            chunk(mut png_trns, b"tRNS", [0u8, 255, 0, 255, 0, 255])
+            chunk(mut png_trns, b"IDAT", z.view_of())
+            chunk(mut png_trns, b"IEND", b"")
+            let dec_trns = image.decode(png_trns.view_of(), caps)?
+            assert dec_trns.w == w && dec_trns.h == h
+            assert std.bytes.eq(dec_trns.pixels, px)
+        }
+    }
+
+    // Invalid filter byte 5 (RGBA8 and RGB8 fused rejection)
+    let bad_png = make_test_png(1, 1, 8, 6, 0, b"", zlib_stored(b"\x05\x01\x02\x03\x04"))
+    assert (try image.decode(bad_png.view_of(), image.Caps.default())) is .Err(.Malformed)
+
+    let bad_rgb_png = make_test_png(1, 1, 8, 2, 0, b"", zlib_stored(b"\x05\x01\x02\x03"))
+    assert (try image.decode(bad_rgb_png.view_of(), image.Caps.default())) is .Err(.Malformed)
+
+    // Large IDAT (> 8192 bytes) corrupt IDAT CRC trailer (payload/Adler untouched) rejected on 4-way CRC-32 path
+    let big_px = l1_photo(80, 80, false, 777u32)
+    let big_png = image.png_encode(image.Image { w: 80, h: 80, pixels: big_px.clone() })?
+    assert big_png.len() > 8192
+    let n = big_png.len()
+    assert big_png[n - 8] == 73u8 && big_png[n - 7] == 69u8 && big_png[n - 6] == 78u8 && big_png[n - 5] == 68u8
+    let dec_ok = image.decode(big_png.view_of(), image.Caps.default())?
+    assert std.bytes.eq(dec_ok.pixels, big_px)
+    let corrupted = big_png.clone()
+    corrupted[n - 16] = corrupted[n - 16] ^ (0x80u8)
+    assert (try image.decode(corrupted.view_of(), image.Caps.default())) is .Err(.Malformed)
+}
+
+test "L1 PNG photo encoder covers pair_mode 0/1/2 and odd widths below 65535 bytes" {
+    let widths: [u32; 8] = [1, 3, 7, 15, 16, 17, 33, 65]
+    for w in widths {
+        let h: u32 = 40
+        for opaque in [true, false] {
+            let px: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+            let rng: std.rand.Rng = std.rand.seeded((w * 977 + if opaque { 1 } else { 2 }).to_u64())
+            for y in 0..h {
+                for x in 0..w {
+                    let step = ((rng.next() >> 59).to_u32() & 31u32).wrapping_sub(16u32)
+                    px.push(((x * 2).wrapping_add(y).wrapping_add(step) & 255).to_u8())
+                    px.push((x.wrapping_add(y * 3).wrapping_add(step >> 1) & 255).to_u8())
+                    px.push((120u32.wrapping_add(step) & 255).to_u8())
+                    px.push(if opaque { 255u8 } else { (200u32.wrapping_add(step >> 1) & 255).to_u8() })
+                }
+            }
+            let encoded = image.png_encode(image.Image { w, h, pixels: px.clone() })?
+            let decoded = image.decode(encoded.view_of(), image.Caps.default())?
+            assert std.bytes.eq(decoded.pixels, px)
+        }
+    }
+    // Wide [-32, 31] (pair_mode 2) with sharp outliers and noisy (pair_mode 0)
+    for amp in [6u32, 20u32, 90u32] {
+        let w: u32 = 80
+        let h: u32 = 64
+        let px: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+        let rng: std.rand.Rng = std.rand.seeded((amp * 0x10101 + 17).to_u64())
+        for y in 0..h {
+            for x in 0..w {
+                let d = rng.below((amp * 2 + 1).to_u64()).to_i32() - amp.to_i32()
+                let edge = if x == 40 && y > 10 && y < 50 { 180i32 } else { 0i32 }
+                px.push(((128 + d + edge) & 255).to_u8())
+                px.push(((110 - d + edge) & 255).to_u8())
+                px.push(((90 + (d >> 1)) & 255).to_u8())
+                px.push(((200 + (d >> 2)) & 255).to_u8())
+            }
+        }
+        let encoded = image.png_encode(image.Image { w, h, pixels: px.clone() })?
+        let decoded = image.decode(encoded.view_of(), image.Caps.default())?
+        assert std.bytes.eq(decoded.pixels, px)
+    }
+}
+
+test "L1 PNG streaming photo encoder exceeds 65535 bytes on odd, exact, wide-stride, pair_mode, and stripe inputs" {
+    // 1. Odd widths >= 65535 raw bytes (RGB and RGBA)
+    for opaque in [true, false] {
+        let w: u32 = 131
+        let h: u32 = 170
+        let px = l1_photo(w, h, opaque, if opaque { 41u32 } else { 42u32 })
+        let encoded = image.png_encode(image.Image { w, h, pixels: px.clone() })?
+        assert std.bytes.eq(encoded, l1_canonical_png(px.view_of(), w, h, opaque))
+        let decoded = image.decode(encoded.view_of(), image.Caps.default())?
+        assert std.bytes.eq(decoded.pixels, px)
+    }
+
+    // 2. Exact multiple of 65535 raw bytes (`fill == 0` at EOF): 64x255 RGBA (257*255) and 1456x15 RGB (4369*15)
+    let ex_rgba = l1_photo(64, 255, false, 101u32)
+    let ex_rgba_png = image.png_encode(image.Image { w: 64, h: 255, pixels: ex_rgba.clone() })?
+    assert std.bytes.eq(ex_rgba_png, l1_canonical_png(ex_rgba.view_of(), 64, 255, false))
+    let ex_rgba_dec = image.decode(ex_rgba_png.view_of(), image.Caps.default())?
+    assert std.bytes.eq(ex_rgba_dec.pixels, ex_rgba)
+
+    let ex_rgb = l1_photo(1456, 15, true, 102u32)
+    let ex_rgb_png = image.png_encode(image.Image { w: 1456, h: 15, pixels: ex_rgb.clone() })?
+    assert std.bytes.eq(ex_rgb_png, l1_canonical_png(ex_rgb.view_of(), 1456, 15, true))
+    let ex_rgb_dec = image.decode(ex_rgb_png.view_of(), image.Caps.default())?
+    assert std.bytes.eq(ex_rgb_dec.pixels, ex_rgb)
+
+    // 3. Single row wider than 65535 bytes (`stride > 65535`) for RGBA and RGB
+    let wide_rgba = l1_photo(20_000, 4, false, 201u32)
+    let wide_rgba_png = image.png_encode(image.Image { w: 20_000, h: 4, pixels: wide_rgba.clone() })?
+    assert std.bytes.eq(wide_rgba_png, l1_canonical_png(wide_rgba.view_of(), 20_000, 4, false))
+    let wide_rgba_dec = image.decode(wide_rgba_png.view_of(), image.Caps.default())?
+    assert std.bytes.eq(wide_rgba_dec.pixels, wide_rgba)
+
+    let wide_rgb = l1_photo(22_000, 3, true, 202u32)
+    let wide_rgb_png = image.png_encode(image.Image { w: 22_000, h: 3, pixels: wide_rgb.clone() })?
+    assert std.bytes.eq(wide_rgb_png, l1_canonical_png(wide_rgb.view_of(), 22_000, 3, true))
+    let wide_rgb_dec = image.decode(wide_rgb_png.view_of(), image.Caps.default())?
+    assert std.bytes.eq(wide_rgb_dec.pixels, wide_rgb)
+
+    // 4. pair_mode 1 (amp 6 fails preflight), pair_mode 2 ([-32,31] + outliers), pair_mode 0 (wide noise)
+    for amp in [6u32, 20u32, 95u32] {
+        let w: u32 = 160
+        let h: u32 = 120
+        let px: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+        let rng: std.rand.Rng = std.rand.seeded((amp * 0x20201 + 33).to_u64())
+        for y in 0..h {
+            for x in 0..w {
+                let d = rng.below((amp * 2 + 1).to_u64()).to_i32() - amp.to_i32()
+                let edge = if x == 80 && y > 10 && y < 110 { 180i32 } else { 0i32 }
+                px.push(((128 + d + edge) & 255).to_u8())
+                px.push(((110 - d + edge) & 255).to_u8())
+                px.push(((90 + (d >> 1)) & 255).to_u8())
+                px.push(((200 + (d >> 2)) & 255).to_u8())
+            }
+        }
+        let encoded = image.png_encode(image.Image { w, h, pixels: px.clone() })?
+        assert std.bytes.eq(encoded, l1_canonical_png(px.view_of(), w, h, false))
+        let decoded = image.decode(encoded.view_of(), image.Caps.default())?
+        assert std.bytes.eq(decoded.pixels, px)
+    }
+
+    // 5. Adversarial period-8 striped image (noisy row every 8 rows, flat elsewhere) must use LZ77, not inflate
+    let sw: u32 = 512
+    let sh: u32 = 256
+    let stripe = l1_stripe_image(sw, sh, 8u32, 0u32)
+    let stripe_png = image.png_encode(image.Image { w: sw, h: sh, pixels: stripe.clone() })?
+    // 32 noisy rows * 1536 = 49152 bytes; literal-only stream without LZ77 inflates to ~99 KB
+    assert stripe_png.len() < 60_000
+    assert std.bytes.eq(stripe_png, l1_canonical_png(stripe.view_of(), sw, sh, true))
+    let stripe_dec = image.decode(stripe_png.view_of(), image.Caps.default())?
+    assert std.bytes.eq(stripe_dec.pixels, stripe)
+
+    // 6. Streaming abort: 128x928 noisy iff y % 29 == 7 hits every stratified preflight
+    //    sample row (passing sample_is_photo) then aborts mid-stream via ExactPhotoGate.
+    let aw: u32 = 128
+    let ah: u32 = 928
+    let abort_px = l1_stripe_image(aw, ah, 29u32, 7u32)
+    let arow = aw.to_u64() * 4
+    let astride = 1 + aw.to_u64() * 3
+    let araw: Vec<u8> = Vec.filled(astride * ah.to_u64(), 0)
+    for y in 0..ah.to_u64() {
+        let start = y * arow
+        let top = if y == 0 { 0 } else { start - arow }
+        let dst = araw.slice_mut(y * astride, (y + 1) * astride)
+        image.png.filter_row(abort_px.view_of()[start..start + arow], abort_px.view_of()[top..start], true, mut dst)
+    }
+    let sampler = image.png.ResidualSampler.new()
+    for k in 0..32u64 {
+        let y = k * 29 + 7
+        sampler.feed(araw.view_of()[y * astride..(y + 1) * astride], 64)
+    }
+    assert sampler.is_photo()
+    assert !image.png.photo_residuals(araw.view_of())
+    let abort_png = image.png_encode(image.Image { w: aw, h: ah, pixels: abort_px.clone() })?
+    assert std.bytes.eq(abort_png, l1_canonical_png(abort_px.view_of(), aw, ah, true))
+    let abort_dec = image.decode(abort_png.view_of(), image.Caps.default())?
+    assert std.bytes.eq(abort_dec.pixels, abort_px)
+}
+
+test "L1 PNG general inflater handles >= 512B fixed Huffman and skewed 12..15-bit subtables" {
+    // 1. Hand-assembled 512-byte fixed-Huffman (BFINAL=1, BTYPE=01) stream of literals 0x20..0x9f
+    //    (expected = 512 >= 288, fixed-Huffman high-entropy tree).
+    let expected: Vec<u8> = Vec.with_capacity_u8(512)
+    let bits: Vec<u8> = Vec.with_capacity_u8(600)
+    bits.push(0x78u8); bits.push(0x9cu8)
+    let acc: u64 = 3u64 // BFINAL=1, BTYPE=01 (fixed Huffman)
+    let used: u32 = 3
+    for i in 0..512u32 {
+        let sym = (i & 127u32) + 32u32 // 32..159: <=143 are 8-bit (0x30+sym), >=144 are 9-bit (0x190+sym-144)
+        expected.push(sym.to_u8())
+        let (code, width) = if sym <= 143u32 {
+            (0x30u32 + sym, 8u32)
+        } else {
+            (0x190u32 + (sym - 144u32), 9u32)
+        }
+        let rev: u32 = 0
+        for b in 0..width {
+            rev = (rev << 1) | ((code >> b) & 1u32)
+        }
+        acc = acc | (rev.to_u64() << used.to_u64())
+        used += width
+        while used >= 8u32 {
+            bits.push((acc & 255u64).to_u8())
+            acc >>= 8
+            used -= 8u32
+        }
+    }
+    // EOB = symbol 256 -> 7-bit code 0000000
+    used += 7u32
+    while used > 0u32 {
+        bits.push((acc & 255u64).to_u8())
+        acc >>= 8
+        used = if used >= 8u32 { used - 8u32 } else { 0u32 }
+    }
+    put_be32(mut bits, std.compress.deflate.adler32(expected.view_of()))
+    let got_fix = image.png.inflate_rows(bits.view_of(), 512, 8)?
+    assert std.bytes.eq(got_fix, expected)
+
+    // 2. Strongly skewed 16 KiB stream (reaches 12-bit dynamic literals) via direct fast path
+    let skew: Vec<u8> = Vec.with_capacity_u8(16384)
+    let skew_rng: std.rand.Rng = std.rand.seeded(0x1122_3344u64)
+    for _i in 0..16384u32 {
+        let r = (skew_rng.next() >> 48).to_u32()
+        let v: u8 = if r < 40000u32 { 0u8 }
+            else if r < 52000u32 { 1u8 }
+            else if r < 58000u32 { 2u8 }
+            else if r < 61000u32 { 3u8 }
+            else if r < 62500u32 { 4u8 }
+            else if r < 63500u32 { 5u8 }
+            else { (r & 255u32).to_u8() }
+        skew.push(v)
+    }
+    let zskew = std.compress.deflate.deflate_zlib(skew.view_of())
+    let got_skew = image.png.inflate_rows(zskew.view_of(), skew.len(), 64)?
+    assert std.bytes.eq(got_skew, skew)
+
+    // 3. Deterministic dynamic blocks with explicit 12..15-bit literal/length/EOB codes
+    //    and 11..15-bit distance codes (short-code and high-entropy trees).
+    let dist_lens: Vec<u8> = Vec.filled(16, 0)
+    for i in 0..14u64 { dist_lens[i] = (i + 1).to_u8() }
+    dist_lens[14] = 15u8
+    dist_lens[15] = 15u8
+
+    // Mode 2 (multi-symbol): 0..12 -> 1..13, EOB (256) -> 14, literal 13 -> 15, len-3 (257) -> 15.
+    let lit_a: Vec<u8> = Vec.filled(258, 0)
+    for i in 0..13u64 { lit_a[i] = (i + 1).to_u8() }
+    lit_a[256] = 14u8
+    lit_a[13] = 15u8
+    lit_a[257] = 15u8
+    l1_check_dyn_subtable(lit_a.view_of(), dist_lens.view_of(), 14u64, 11u64)?
+
+    // Mode 1 (single-symbol, p_short == 0): 0..62 -> 6, 63..70 -> 7..14, EOB (256) -> 15, len-3 (257) -> 15.
+    let lit_b: Vec<u8> = Vec.filled(258, 0)
+    for i in 0..63u64 { lit_b[i] = 6u8 }
+    for i in 0..8u64 { lit_b[63 + i] = (7 + i).to_u8() }
+    lit_b[256] = 15u8
+    lit_b[257] = 15u8
+    l1_check_dyn_subtable(lit_b.view_of(), dist_lens.view_of(), 71u64, 68u64)?
+}
+
+priv fn l1_put_lsb(mut out: Vec<u8>, mut acc: u64, mut used: u32, val: u32, width: u32) {
+    acc = acc | (val.to_u64() << used.to_u64())
+    used += width
+    while used >= 8u32 {
+        out.push((acc & 255u64).to_u8())
+        acc >>= 8
+        used -= 8u32
+    }
+}
+
+priv fn l1_canonical_codes(lengths: [u8]) -> Vec<u32> {
+    let counts = [0u32; 16]
+    for i in 0..lengths.len() {
+        let w = lengths[i].to_u64()
+        if w != 0 { counts[w] += 1 }
+    }
+    let next = [0u32; 16]
+    let code: u32 = 0
+    for b in 1..16u64 {
+        code = (code + counts[b - 1]) << 1
+        next[b] = code
+    }
+    let codes: Vec<u32> = Vec.filled(lengths.len(), 0)
+    for i in 0..lengths.len() {
+        let w = lengths[i].to_u64()
+        if w != 0 {
+            let c = next[w]
+            next[w] = c + 1
+            let rev: u32 = 0
+            for bit in 0..w.to_u32() { rev = (rev << 1) | ((c >> bit) & 1u32) }
+            codes[i] = rev
+        }
+    }
+    codes
+}
+
+priv fn l1_check_dyn_subtable(lit_lens: [u8], dist_lens: [u8], alpha: u64, long_base: u64) fails { image.Error } {
+    let lit_codes = l1_canonical_codes(lit_lens)
+    let dist_codes = l1_canonical_codes(dist_lens)
+    let out: Vec<u8> = Vec.with_capacity_u8(2048)
+    let expected: Vec<u8> = Vec.with_capacity_u8(1024)
+    out.push(0x78u8); out.push(0x9cu8)
+    let acc: u64 = 0u64
+    let used: u32 = 0u32
+    l1_put_lsb(mut out, mut acc, mut used, 1u32, 1u32)
+    l1_put_lsb(mut out, mut acc, mut used, 2u32, 2u32)
+    l1_put_lsb(mut out, mut acc, mut used, (lit_lens.len() - 257).to_u32(), 5u32)
+    l1_put_lsb(mut out, mut acc, mut used, (dist_lens.len() - 1).to_u32(), 5u32)
+    l1_put_lsb(mut out, mut acc, mut used, 15u32, 4u32)
+    // Fixed 4-bit code-length alphabet for symbols 0..15 (Kraft sum 1).
+    for i in 0..19u64 {
+        let sym = std.compress.deflate.CL_ORDER[i]
+        l1_put_lsb(mut out, mut acc, mut used, if sym < 16u8 { 4u32 } else { 0u32 }, 3u32)
+    }
+    for i in 0..lit_lens.len() {
+        let s = lit_lens[i].to_u32()
+        let rev = ((s & 1u32) << 3) | ((s & 2u32) << 1) | ((s & 4u32) >> 1) | ((s & 8u32) >> 3)
+        l1_put_lsb(mut out, mut acc, mut used, rev, 4u32)
+    }
+    for i in 0..dist_lens.len() {
+        let s = dist_lens[i].to_u32()
+        let rev = ((s & 1u32) << 3) | ((s & 2u32) << 1) | ((s & 4u32) >> 1) | ((s & 8u32) >> 3)
+        l1_put_lsb(mut out, mut acc, mut used, rev, 4u32)
+    }
+    // 280 initial literals populate the 256-byte match window and cover all 12..15-bit literals.
+    for i in 0..280u64 {
+        let sym = i % alpha
+        l1_put_lsb(mut out, mut acc, mut used, lit_codes[sym], lit_lens[sym].to_u32())
+        expected.push(sym.to_u8())
+    }
+    // Length-3 matches across all 11..15-bit distance codes (10..15) with max extra bits.
+    for dc in 10..16u64 {
+        l1_put_lsb(mut out, mut acc, mut used, lit_codes[257], lit_lens[257].to_u32())
+        l1_put_lsb(mut out, mut acc, mut used, dist_codes[dc], dist_lens[dc].to_u32())
+        let eb = std.compress.deflate.DIST_EXTRA[dc].to_u32()
+        let extra = (1u32 << eb) - 1u32
+        if eb != 0 { l1_put_lsb(mut out, mut acc, mut used, extra, eb) }
+        let dist = std.compress.deflate.DIST_BASE[dc].to_u64() + extra.to_u64()
+        let base_pos = expected.len() - dist
+        for k in 0..3u64 { expected.push(expected[base_pos + k]) }
+        for off in 0..3u64 {
+            let sym = long_base + off
+            l1_put_lsb(mut out, mut acc, mut used, lit_codes[sym], lit_lens[sym].to_u32())
+            expected.push(sym.to_u8())
+        }
+    }
+    // > 288 trailing literals ensure the matches and subtable lookups run inside the main loop
+    // (pos <= expected - 288), followed by trailing literals near the end of the buffer.
+    for i in 0..320u64 {
+        let sym = (i + long_base) % alpha
+        l1_put_lsb(mut out, mut acc, mut used, lit_codes[sym], lit_lens[sym].to_u32())
+        expected.push(sym.to_u8())
+    }
+    l1_put_lsb(mut out, mut acc, mut used, lit_codes[256], lit_lens[256].to_u32())
+    if used != 0u32 { out.push((acc & 255u64).to_u8()) }
+    put_be32(mut out, std.compress.deflate.adler32(expected.view_of()))
+
+    let via_rows = image.png.inflate_rows(out.view_of(), expected.len(), 8)?
+    assert std.bytes.eq(via_rows, expected)
+    let via_std: Vec<u8> = try {
+        std.compress.deflate.inflate_zlib(out.view_of(), std.compress.deflate.Options.default())?
+    } catch { _ => { assert false; [] } }
+    assert std.bytes.eq(via_std, expected)
+}
+
+priv fn l1_build_rgb_png(rgba: [u8], w: u32, h: u32, filter: u8) -> Vec<u8> {
+    let raw = filter_rgb_from_rgba(rgba, w, h, filter)
+    make_test_png(w, h, 8, 2, 0, b"", zlib_stored(raw))
+}
+
+priv fn l1_emit_single_block_and_verify(block: [u8]) -> u8 fails { std.compress.deflate.Error } {
+    let cap = block.len() + 128
+    let out: Vec<u8> = Vec.filled(cap, 0u8)
+    out[0] = 0x78u8; out[1] = 0x01u8
+    let s = image.png.HuffScratch.new()
+    let w = image.png.FastWriter { pos: 2, acc: 0, used: 0 }
+    {
+        let os = out.view_of_mut()
+        image.png.emit_photo_block(block, true, mut s, mut w, mut os)
+        image.png.fast_align(mut w, mut os)
+        let adler = std.compress.deflate.adler32(block)
+        std.bytes.store_u32_le_slice(mut os, w.pos, adler.swap_bytes())
+        w.pos += 4
+    }
+    out.truncate(w.pos)
+    let got = std.compress.deflate.inflate_zlib(out.view_of(), std.compress.deflate.Options.default())?
+    assert std.bytes.eq(got, block)
+    (out[2] >> 1) & 3u8
+}
+
+test "w2 emit_photo_block covers min_len 1, pair16, pair32, and dynamic_min2 paths" {
+    // 1. min_len == 1 (single symbol + EOB -> code length 1, falls back to emit_dynamic_body).
+    let mono: Vec<u8> = Vec.filled(2048, 0x5au8)
+    let _ = l1_emit_single_block_and_verify(mono.view_of())?
+    // 2. min_len == 1 skewed (90% zero, 10% distinct symbols).
+    let skewed: Vec<u8> = Vec.filled(4096, 0u8)
+    for i in 0..400u64 { skewed[i * 10] = ((i % 7) + 1).to_u8() }
+    let _ = l1_emit_single_block_and_verify(skewed.view_of())?
+    // 3. pair16 (>= 99.5% in [-16, 15], min_len >= 2) with outliers at word boundaries.
+    let p16: Vec<u8> = Vec.filled(8192, 0u8)
+    for i in 0..p16.len() {
+        let v = (i * 7 + (i >> 3)) & 31
+        p16[i] = if v < 16 { v.to_u8() } else { (v + 224).to_u8() }
+    }
+    p16[0] = 16u8; p16[7] = 239u8; p16[8184] = 128u8
+    let _ = l1_emit_single_block_and_verify(p16.view_of())?
+    // 4. pair32 (>= 98% in [-32, 31], < 99.5% in [-16, 15], min_len >= 2) with boundary outliers.
+    let p32: Vec<u8> = Vec.filled(8199, 0u8)
+    for i in 0..p32.len() {
+        let v = (i * 13 + (i >> 2)) & 63
+        p32[i] = if v < 32 { v.to_u8() } else { (v + 192).to_u8() }
+    }
+    p32[1] = 32u8; p32[15] = 223u8; p32[8191] = 200u8
+    let _ = l1_emit_single_block_and_verify(p32.view_of())?
+    // 5. dynamic_min2: compressible distribution outside both pair ranges ([-32, 31]),
+    // both at min_len == 2 (4 equal symbols in 80..83) and wider 64 equal symbols (64..127).
+    let dyn4: Vec<u8> = Vec.filled(8199, 0u8)
+    for i in 0..dyn4.len() { dyn4[i] = (80 + ((i * 3 + (i >> 2)) & 3)).to_u8() }
+    assert l1_emit_single_block_and_verify(dyn4.view_of())? == 2u8
+    let dyn64: Vec<u8> = Vec.filled(8199, 0u8)
+    for i in 0..dyn64.len() { dyn64[i] = (64 + ((i * 13 + (i >> 2)) & 63)).to_u8() }
+    assert l1_emit_single_block_and_verify(dyn64.view_of())? == 2u8
+    // 6. Stored/short edge lengths (uniform 256 symbols selects stored for large blocks).
+    for n in [0u64, 1, 7, 8, 9, 15, 16, 17, 1023, 1024, 2048] {
+        let wide: Vec<u8> = Vec.filled(n, 0u8)
+        for i in 0..n { wide[i] = ((i * 29 + 3) & 255).to_u8() }
+        let _ = l1_emit_single_block_and_verify(wide.view_of())?
+    }
+}
+
+test "w2 png_encode opacity check handles 128B/32B SIMD boundaries and single translucent tails" {
+    let widths = [1u32, 4, 7, 8, 9, 31, 32, 33, 64, 65]
+    for w in widths {
+        let px: Vec<u8> = Vec.filled(w.to_u64() * 4, 0u8)
+        for i in 0..w.to_u64() { px[i * 4 + 3] = 255u8 }
+        let enc_op = image.png_encode(image.Image { w, h: 1, pixels: px.clone() })?
+        assert enc_op[25] == 2u8
+        // Clear a single alpha byte at first, middle, 128B edge, and last pixel.
+        for bad in [0u64, w.to_u64() / 2, w.to_u64() - 1] {
+            let mod_px = px.clone()
+            mod_px[bad * 4 + 3] = 254u8
+            let enc_tr = image.png_encode(image.Image { w, h: 1, pixels: mod_px })?
+            assert enc_tr[25] == 6u8
+        }
+    }
+}
+
+test "w2 single-alloc RGB decode and unfilter edge widths match exact pixels and reject corruption" {
+    let caps = image.Caps.default()
+    for w in [1u32, 2, 3, 4, 5, 7, 8, 9, 11, 12, 13, 15, 16, 17, 33] {
+        for h in [1u32, 2, 4] {
+            let want = l1_rgba_pixels(w, h)
+            for i in 0..(w.to_u64() * h.to_u64()) { want[i * 4 + 3] = 255u8 }
+            for f in 0..5u8 {
+                let png = l1_build_rgb_png(want.view_of(), w, h, f)
+                let got = image.png_decode(png.view_of(), caps, .Libpng)?
+                assert got.w == w && got.h == h
+                assert std.bytes.eq(got.pixels, want)
+            }
+        }
+    }
+    // Extreme wrapping values for Average (255+255, 0+255) and Paeth (u - 2*d = -510, +255).
+    let ext: Vec<u8> = Vec.filled(20 * 4 * 2, 0u8)
+    for i in 0..(20u64 * 2) {
+        let hi = if (i & 1) == 0 { 255u8 } else { 0u8 }
+        ext[i * 4] = hi; ext[i * 4 + 1] = if (i % 3) == 0 { 128u8 } else { hi }
+        ext[i * 4 + 2] = 255u8.wrapping_sub(hi); ext[i * 4 + 3] = 255u8
+    }
+    for f in 0..5u8 {
+        let prgb = l1_build_rgb_png(ext.view_of(), 20, 2, f)
+        assert std.bytes.eq(image.png_decode(prgb.view_of(), caps, .Libpng)?.pixels, ext)
+        let prgba = w3_build_png(20, 2, 8, 6, ext.view_of(), [f], b"", b"")
+        assert std.bytes.eq(image.png_decode(prgba.view_of(), caps, .Libpng)?.pixels, ext)
+    }
+    // Corrupt CRC, corrupt Adler-32, truncated stream, and trailing junk on direct RGB path.
+    let good = l1_build_rgb_png(ext.view_of(), 20, 2, 3)
+    let bad_crc = good.clone()
+    let idat_end = good.len() - 12
+    bad_crc[idat_end - 1] = bad_crc[idat_end - 1] ^ 1u8
+    assert (try image.png_decode(bad_crc.view_of(), caps, .Libpng)) is .Err(.Malformed)
+    let trunc = good[0..good.len() - 16].to_vec()
+    assert (try image.png_decode(trunc.view_of(), caps, .Libpng)) is .Err(.Malformed)
+    let extra = good.clone(); extra.push(0u8)
+    assert (try image.png_decode(extra.view_of(), caps, .Libpng)) is .Err(.Malformed)
+}
+
+test "w2 filter_row covers score_chunk32 8160B chunk boundary and RGB/RGBA bulk roundtrip" {
+    let caps = image.Caps.default()
+    for w in [1u32, 3, 4, 15, 16, 17, 48, 2048, 2053] {
+        let px = l1_photo(w, 2, true, 0x1234_5678u32 + w)
+        let enc = image.png_encode(image.Image { w, h: 2, pixels: px.clone() })?
+        assert std.bytes.eq(image.png_decode(enc.view_of(), caps, .Libpng)?.pixels, px)
+        if w <= 2053 {
+            let px_a = l1_photo(w, 2, false, 0x8765_4321u32 + w)
+            px_a[3] = 123u8
+            let enc_a = image.png_encode(image.Image { w, h: 2, pixels: px_a.clone() })?
+            assert std.bytes.eq(image.png_decode(enc_a.view_of(), caps, .Libpng)?.pixels, px_a)
+        }
+    }
+}
+
+test "w2 inflate_rows_with_cap dispatch boundaries and error parity" {
+    // Low ratio (< 0.70), mid ratio (0.70..0.88), and high ratio (> 0.88, >= 4096B).
+    let low: Vec<u8> = Vec.filled(8192, 0u8)
+    for i in 0..low.len() { low[i] = (i & 3).to_u8() }
+    let z_low = std.compress.deflate.deflate_zlib(low.clone())
+    let d_low = image.png.inflate_rows_with_cap(z_low.view_of(), low.len(), low.len() + 2048, 8)?
+    assert std.bytes.eq(d_low, low)
+    let high: Vec<u8> = std.rand.stream_bytes(0x9e37_79b9u64, 8192)
+    let mid: Vec<u8> = Vec.filled(8192, 0x41u8)
+    let mid_rng: std.rand.Rng = std.rand.seeded(0x517c_c1b7u64)
+    for i in 2048..mid.len() {
+        mid[i] = (mid_rng.next() >> 56).to_u8()
+    }
+    let z_mid = std.compress.deflate.deflate_zlib(mid.clone())
+    assert z_mid.len() * 100 >= mid.len() * 70 && z_mid.len() * 100 <= mid.len() * 88
+    let d_mid = image.png.inflate_rows_with_cap(z_mid.view_of(), mid.len(), mid.len() + 2048, 8)?
+    assert std.bytes.eq(d_mid, mid)
+    let z_high = std.compress.deflate.deflate_zlib(high.clone())
+    let d_high = image.png.inflate_rows_with_cap(z_high.view_of(), high.len(), high.len() + 2048, 8)?
+    assert std.bytes.eq(d_high, high)
+    // Wrong expected length with min_cap > expected fails Malformed.
+    let r_short = try image.png.inflate_rows_with_cap(z_high, high.len() + 1, high.len() + 4096, 8)
+    assert r_short is .Err(.Malformed)
+    // Corrupt Adler-32 trailer with min_cap > expected fails Malformed.
+    let z_bad = z_high.clone()
+    let last = z_bad.len() - 1
+    z_bad[last] = z_bad[last] ^ 1u8
+    let r_bad = try image.png.inflate_rows_with_cap(z_bad, high.len(), high.len() + 2048, 8)
+    assert r_bad is .Err(.Malformed)
+    // Unsupported preset dictionary flag (FDICT = 0x20) fails Unsupported.
+    let z_dict: [u8; 6] = [0x78u8, 0xbbu8, 0, 0, 0, 0]
+    assert (try image.png.inflate_rows_with_cap(z_dict, 1, 16, 8)) is .Err(.Unsupported)
+}

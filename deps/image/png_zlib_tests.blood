@@ -1,0 +1,213 @@
+/// Unit tests for internal `image.png` zlib helpers.
+namespace image.png
+
+test "PNG photo residuals span dynamic blocks and verify the zlib trailer" {
+    let raw: Vec<u8> = Vec.filled(131_103, 0)
+    let rng: std.rand.Rng = std.rand.seeded(0x7ea3_6451u64)
+    for b in mut raw {
+        b = (rng.next() >> 56u64).to_u8()
+    }
+    assert photo_residuals(raw)
+    let z = compress_rows(raw.clone())
+    let decoded = std.compress.deflate.inflate_zlib(z, std.compress.deflate.Options.default())?
+    assert std.bytes.eq(decoded, raw)
+    let last = z.len() - 1
+    z[last] = z[last] ^ 1
+    let result: Result<Vec<u8>, image.Error> = try { .Ok(inflate_rows(z, raw.len(), 8)?) } catch { e => .Err(e) }
+    assert result is .Err(.Malformed)
+}
+
+test "ResidualSampler and emit_photo_block guard undersized buffers and match multiplication" {
+    let empty_sampler = ResidualSampler { seen: [], matches: 0, samples: 0 }
+    empty_sampler.feed(b"abcdefghijkl", 8)
+    assert !empty_sampler.is_photo()
+
+    let hi_eq = ResidualSampler { seen: Vec.filled(1024, 0), matches: 1_431_655_765u32, samples: 4_294_967_295u32 }
+    assert !hi_eq.is_photo()
+    let hi_over = ResidualSampler { seen: Vec.filled(1024, 0), matches: 1_431_655_766u32, samples: 4_294_967_295u32 }
+    assert !hi_over.is_photo()
+    let hi_under = ResidualSampler { seen: Vec.filled(1024, 0), matches: 1_431_655_764u32, samples: 4_294_967_295u32 }
+    assert hi_under.is_photo()
+
+    let block: Vec<u8> = Vec.filled(1024, 0x3cu8)
+    let bad_words = HuffScratch { words: [], ..HuffScratch.new() }
+    let out: Vec<u8> = Vec.filled(block.len() + 64, 0u8)
+    out[0] = 0x78u8; out[1] = 0x01u8
+    let w = FastWriter { pos: 2, acc: 0, used: 0 }
+    {
+        let os = out.view_of_mut()
+        emit_photo_block(block.view_of(), true, mut bad_words, mut w, mut os)
+        fast_align(mut w, mut os)
+        std.bytes.store_u32_le_slice(mut os, w.pos, std.compress.deflate.adler32(block.view_of()).swap_bytes())
+        w.pos += 4
+    }
+    out.truncate(w.pos)
+    assert ((out[2] >> 1) & 3u8) == 0u8
+    let inflated = std.compress.deflate.inflate_zlib(out.view_of(), std.compress.deflate.Options.default())?
+    assert std.bytes.eq(inflated.view_of(), block.view_of())
+
+    let bad_weight = HuffScratch { weight: Vec.filled(300, 0), ..HuffScratch.new() }
+    let tiny_out: Vec<u8> = Vec.filled(4, 0x77u8)
+    let wt = FastWriter { pos: 0, acc: 0, used: 0 }
+    {
+        let tos = tiny_out.view_of_mut()
+        emit_photo_block(block.view_of(), true, mut bad_weight, mut wt, mut tos)
+    }
+    assert wt.pos == 0 && tiny_out[0] == 0x77u8
+}
+
+test "PNG photo residual sampling uses three-byte repeats and safe empty sentinel" {
+    let raw: Vec<u8> = Vec.filled(12_000, 0)
+    let rng: std.rand.Rng = std.rand.seeded(0x51a3_c7e9u64)
+    let table = [0u8; 32]
+    for k in 0..32u64 {
+        table[k] = (rng.next() >> 56u64).to_u8()
+    }
+    for k in 0..4000u64 {
+        let v = table[(rng.next() >> 59u64) & 31u64]
+        raw[3 * k] = v
+        raw[3 * k + 1] = v
+        raw[3 * k + 2] = v
+    }
+    assert !photo_residuals(raw.view_of())
+    let correlated = ResidualSampler.new()
+    correlated.feed(raw.view_of(), 2048u64)
+    assert !correlated.is_photo()
+
+    let zero_triple = [0u8, 0, 0, 0]
+    let single = ResidualSampler.new()
+    single.feed(zero_triple, 4u64)
+    assert single.is_photo()
+
+    let fresh: Vec<u8> = Vec.filled(12_000, 0)
+    let fresh_rng: std.rand.Rng = std.rand.seeded(0x9e37_79b9u64)
+    for b in mut fresh {
+        b = (fresh_rng.next() >> 56u64).to_u8()
+    }
+    assert photo_residuals(fresh.view_of())
+    let random = ResidualSampler.new()
+    random.feed(fresh.view_of(), 2048u64)
+    assert random.is_photo()
+}
+
+test "build_gen_dist rejects out-of-range and wrapping offset or hdist" {
+    let dist: Vec<u32> = Vec.filled(GEN_DIST_CAP, GNL_BAD)
+    let ds = dist.view_of_mut()
+    let lens = [0u8; 4]
+    assert !build_gen_dist(lens, 5, 1, mut ds)
+    assert !build_gen_dist(lens, 2, 3, mut ds)
+    assert !build_gen_dist(lens, std.u64.MAX, 1, mut ds)
+    let wide = [0u8; 40]
+    assert !build_gen_dist(wide, 0, 33, mut ds)
+    assert build_gen_dist([1u8], 0, 1, mut ds)
+}
+
+test "try_fast_inflate_cap guards oversized expansion, trailing bytes, and bad Adler-32" {
+    let huge = 1u64 << 50
+    let umax = std.u64.MAX
+    let trunc_dyn: [u8; 7] = [0x78u8, 0x01, 0x05, 0x00, 0x00, 0x00, 0x01]
+    assert try_fast_inflate_cap(trunc_dyn, 65536, 8, 65536) is .None
+    assert try_fast_inflate_cap(trunc_dyn, 100, 8, 100) is .None
+    assert try_fast_inflate_cap(trunc_dyn, huge, 8, huge) is .None
+    assert try_fast_inflate_cap(trunc_dyn, umax, 8, umax) is .None
+    assert try_fast_inflate_cap(trunc_dyn, umax - 7, 8, umax - 7) is .None
+    let match_dyn: [u8; 10] = [0x78u8, 0x01, 0x05, 0xe0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01]
+    assert try_fast_inflate_cap(match_dyn, huge, 8, huge) is .None
+
+    let raw: Vec<u8> = Vec.filled(70_000, 0)
+    let rng: std.rand.Rng = std.rand.seeded(0x55aa_33ccu64)
+    for b in mut raw {
+        b = (rng.next() >> 58u64).to_u8()
+    }
+    assert photo_residuals(raw)
+    let z = compress_rows(raw.clone())
+    assert z[0] == 0x78u8 && z[1] == 0x01u8 && ((z[2] >> 1) & 3u8) == 2u8
+    let .Some(got) = try_fast_inflate_cap(z, raw.len(), 16, raw.len()) else { assert false; return }
+    assert std.bytes.eq(got, raw)
+    let slack_cap = raw.len() + (raw.len() >> 1u64) + 4096u64
+    let over_slack = 150_000u64
+    let .Some(got_huge) = try_fast_inflate_cap(z, raw.len(), 16, umax) else { assert false; return }
+    assert std.bytes.eq(got_huge, raw) && got_huge.cap() < slack_cap
+    let .Some(got_over) = try_fast_inflate_cap(z, raw.len(), 16, over_slack) else { assert false; return }
+    assert std.bytes.eq(got_over, raw) && got_over.cap() < slack_cap
+    let via_cap = inflate_rows_with_cap(z, raw.len(), umax, 16)?
+    assert std.bytes.eq(via_cap, raw) && via_cap.cap() < slack_cap
+    let via_over = inflate_rows_with_cap(z, raw.len(), over_slack, 16)?
+    assert std.bytes.eq(via_over, raw) && via_over.cap() < slack_cap
+    let into_fast: Vec<u8> = []
+    inflate_rows_into(z, raw.len(), over_slack, 16, mut into_fast)?
+    assert std.bytes.eq(into_fast, raw) && into_fast.cap() < slack_cap
+    let into_fast_huge: Vec<u8> = []
+    inflate_rows_into(z, raw.len(), umax, 16, mut into_fast_huge)?
+    assert std.bytes.eq(into_fast_huge, raw) && into_fast_huge.cap() < slack_cap
+    let std_slack = 9u64 + (9u64 >> 1u64) + 4096u64
+    let z_std = std.compress.deflate.deflate_zlib(b"hello png")
+    let via_std = inflate_rows_with_cap(z_std, 9, umax, 4)?
+    assert std.bytes.eq(via_std, b"hello png") && via_std.cap() < std_slack
+    let via_std_over = inflate_rows_with_cap(z_std, 9, 8192u64, 4)?
+    assert std.bytes.eq(via_std_over, b"hello png") && via_std_over.cap() < std_slack
+    let into_std: Vec<u8> = []
+    inflate_rows_into(z_std, 9, 8192u64, 4, mut into_std)?
+    assert std.bytes.eq(into_std, b"hello png") && into_std.cap() < std_slack
+    let into_std_huge: Vec<u8> = []
+    inflate_rows_into(z_std, 9, umax, 4, mut into_std_huge)?
+    assert std.bytes.eq(into_std_huge, b"hello png") && into_std_huge.cap() < std_slack
+    let padded = z.clone()
+    padded.push(0u8)
+    assert try_fast_inflate_cap(padded, raw.len(), 16, raw.len()) is .None
+    let last = z.len() - 1
+    z[last] = z[last] ^ 1u8
+    assert try_fast_inflate_cap(z, raw.len(), 16, raw.len()) is .None
+}
+
+test "min_cap_hint_ok binds raster cap and expansion slack boundaries" {
+    let max_out = image.MAX_RASTER_PIXELS * 4u64
+    assert min_cap_hint_ok(max_out, max_out)
+    assert !min_cap_hint_ok(max_out, max_out + 1u64)
+    let slack = 480u64 + 240u64 + 4096u64
+    assert min_cap_hint_ok(480u64, slack)
+    assert !min_cap_hint_ok(480u64, slack + 1u64)
+    let umax = std.u64.MAX
+    assert !min_cap_hint_ok(umax, umax)
+    assert !min_cap_hint_ok(max_out, umax)
+    assert !min_cap_hint_ok(umax, 0u64)
+}
+
+test "inflate_rows_with_cap and inflate_rows_into ignore oversized min_cap on SoA path" {
+    let n = 8192u64
+    let raw: Vec<u8> = Vec.filled(n, 0)
+    let rng: std.rand.Rng = std.rand.seeded(0x2c1b_3c6du64)
+    for b in mut raw { b = (rng.next() >> 58u64).to_u8() }
+    let z = compress_rows(raw.clone())
+    assert z[0] == 0x78u8
+    z[1] = 0x9cu8
+    assert z.len() * 100u64 >= n * 30u64
+    let over = n + (n >> 1u64) + 4097u64
+    assert try_soa_zlib_inflate_cap(z, n, 16, n) is .Some(_)
+    assert try_soa_zlib_inflate_cap(z, n, 16, over) is .None
+    let via_base = inflate_rows_with_cap(z, n, n, 16)?
+    let into_base: Vec<u8> = []
+    inflate_rows_into(z, n, n, 16, mut into_base)?
+    assert via_base.cap() >= n + 16u64
+    assert into_base.cap() >= n + 16u64
+    for bad in [over, std.u64.MAX] {
+        let via = inflate_rows_with_cap(z, n, bad, 16)?
+        assert std.bytes.eq(via, raw)
+        assert via.cap() == via_base.cap()
+        assert via.cap() < over
+        let into: Vec<u8> = []
+        inflate_rows_into(z, n, bad, 16, mut into)?
+        assert std.bytes.eq(into, raw)
+        assert into.cap() == into_base.cap()
+        assert into.cap() < over
+    }
+    let valid = n + 1024u64
+    let via_ok = inflate_rows_with_cap(z, n, valid, 16)?
+    assert std.bytes.eq(via_ok, raw)
+    assert via_ok.cap() >= valid
+    let into_ok: Vec<u8> = [0xaau8]
+    inflate_rows_into(z, n, valid, 16, mut into_ok)?
+    assert into_ok[0] == 0xaau8
+    assert std.bytes.eq(into_ok[1..into_ok.len()], raw)
+    assert into_ok.cap() >= 1u64 + valid
+}

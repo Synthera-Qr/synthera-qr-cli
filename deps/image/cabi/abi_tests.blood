@@ -1,0 +1,31 @@
+namespace image.cabi.tests
+
+test "exported ABI wrappers delegate probe, normalize, and root" {
+    assert image.cabi.c_root() == 0x424c_4931
+
+    let gif = b"GIF89a\x03\x00\x02\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x03\x00\x02\x00\x00"
+    let out: [u8; 16] = [0xa5; 16]
+    assert image.cabi.c_probe(gif, 32_000_000, mut out) == image.abi.OK
+    assert std.bytes.load_u32_le(out, 0) == 3 && std.bytes.load_u32_le(out, 4) == 2
+    assert out[8] == 3 && out[9] == 1 && out[10] == 0
+    for i in 11..16 { assert out[i] == 0 }
+
+    let unsupported: [u8; 16] = [0xa5; 16]
+    assert image.cabi.c_probe(b"not an image", 32_000_000, mut unsupported) == image.abi.UNSUPPORTED
+    for i in 0..16 { assert unsupported[i] == 0 }
+
+    let small: [u8; 15] = [7; 15]
+    assert image.cabi.c_probe(gif, 32_000_000, mut small) == image.abi.OUTPUT_TOO_SMALL
+    assert small[0] == 7
+    assert image.cabi.c_normalize(gif, 2000, 2000, 5_242_880, 32_000_000, true, 0x00ff_ffff, mut small) == -image.abi.OUTPUT_TOO_SMALL.to_i64()
+    assert small[0] == 7
+
+    let norm_out: [u8; 16] = [0xa5; 16]
+    assert image.cabi.c_normalize(b"not an image", 2000, 2000, 5_242_880, 32_000_000, true, 0x00ff_ffff, mut norm_out) == -image.abi.UNSUPPORTED.to_i64()
+    for i in 0..16 { assert norm_out[i] == 0 }
+
+    let size_out: [u8; 16] = [0xa5; 16]
+    assert image.cabi.c_normalize(gif, 2000, 2000, 5_242_880, 1, true, 0x00ff_ffff, mut size_out) == -image.abi.SIZE_ERROR.to_i64()
+    assert std.bytes.load_u32_le(size_out, 0) == 3 && std.bytes.load_u32_le(size_out, 4) == 2
+    assert std.bytes.load_u64_le(size_out, 8) == 32
+}

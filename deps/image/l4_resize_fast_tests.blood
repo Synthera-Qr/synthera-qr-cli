@@ -1,0 +1,1822 @@
+namespace image.tests
+
+priv fn l4_bench_source() -> image.Image {
+    let w: u32 = 3840
+    let h: u32 = 2160
+    let pixels: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            pixels.push(((x * 7 + y * 3) & 255).to_u8())
+            pixels.push(((x * 2 + y * 11 + 17) & 255).to_u8())
+            pixels.push(((x * 5 + y * 13 + 91) & 255).to_u8())
+            pixels.push(255)
+        }
+    }
+    image.Image { w, h, pixels: move pixels }
+}
+
+priv fn l4_pattern(width: u32, height: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(width.to_u64() * height.to_u64() * 4)
+    for y in 0..height {
+        for x in 0..width {
+            pixels.push(((x * 53 + y * 19 + 7) & 255).to_u8())
+            pixels.push(((x * 11 + y * 37 + 101) & 255).to_u8())
+            pixels.push(((200i32 - x.to_i32() * 13 - y.to_i32() * 7) & 255).to_u8())
+            pixels.push(255)
+        }
+    }
+    pixels
+}
+
+test "2x opaque resize stays within one byte of the exact Q28 reference" {
+    for dims in [(16u32, 12u32, 8u32, 6u32), (20u32, 10u32, 10u32, 5u32), (34u32, 18u32, 17u32, 9u32)] {
+        let source = image.Image { w: dims.0, h: dims.1, pixels: l4_pattern(dims.0, dims.1) }
+        let fast = image.resize(source, dims.2, dims.3)?
+        let reference = resize_test_i64(source, dims.2, dims.3)?
+        assert fast.w == dims.2 && fast.h == dims.3
+        for i in 0..fast.pixels.len() {
+            let a = fast.pixels[i].to_i32()
+            let b = reference.pixels[i].to_i32()
+            let diff = if a >= b { a - b } else { b - a }
+            assert diff <= 1
+        }
+    }
+}
+
+test "2x translucent resize stays exact against the Q28 reference" {
+    let w: u32 = 14
+    let h: u32 = 10
+    let pixels: Vec<u8> = l4_pattern(w, h)
+    for i in 0..w.to_u64() * h.to_u64() {
+        pixels[i * 4 + 3] = ((i * 29 + 11) % 256).to_u8()
+    }
+    let source = image.Image { w, h, pixels: move pixels }
+    let fast = image.resize(source, 7, 5)?
+    let reference = resize_test_i64(source, 7, 5)?
+    assert std.bytes.eq(fast.pixels, reference.pixels)
+}
+
+fn bench_l4_resize_4k_lanczos3(mut b: std.perf.Bencher) -> u64 {
+    let source = l4_bench_source()
+    let checksum: u64 = 0
+    while b.step() {
+        let out: image.Image = try { image.resize(source, 1920, 1080)? } catch {
+            image.Error.PixelLimit { .. } => { assert false; return 0 },
+            image.Error.Malformed => { assert false; return 0 },
+            image.Error.Unsupported => { assert false; return 0 },
+        }
+        checksum ^= std.bytes.load_u64_le(out.pixels, (checksum & 0x3fffc))
+    }
+    checksum
+}
+
+test "2x translucent resize matches Q28 reference across edge widths and strip boundary" {
+    let cases = [
+        (16u32, 16u32, 8u32, 8u32),
+        (18u32, 16u32, 9u32, 8u32),
+        (20u32, 16u32, 10u32, 8u32),
+        (30u32, 18u32, 15u32, 9u32),
+        (32u32, 16u32, 16u32, 8u32),
+        (34u32, 18u32, 17u32, 9u32),
+        (520u32, 16u32, 260u32, 8u32),
+        (522u32, 18u32, 261u32, 9u32),
+        (528u32, 16u32, 264u32, 8u32),
+        (532u32, 18u32, 266u32, 9u32),
+        (534u32, 18u32, 267u32, 9u32),
+    ]
+    for dims in cases {
+        let pixels: Vec<u8> = l4_pattern(dims.0, dims.1)
+        for i in 0..dims.0.to_u64() * dims.1.to_u64() {
+            let m = i & 15
+            pixels[i * 4 + 3] = if m == 0 { 0u8 }
+                else if m == 1 { 1u8 }
+                else if m == 2 { 255u8 }
+                else { ((i * 37 + 13) & 255).to_u8() }
+        }
+        let source = image.Image { w: dims.0, h: dims.1, pixels: move pixels }
+        let fast = image.resize(source, dims.2, dims.3)?
+        let reference = resize_test_i64(source, dims.2, dims.3)?
+        assert std.bytes.eq(fast.pixels, reference.pixels)
+    }
+}
+
+test "2x opaque resize matches Q28 reference within 1 across edge widths and strip boundary" {
+    let cases = [
+        (16u32, 16u32, 8u32, 8u32),
+        (18u32, 16u32, 9u32, 8u32),
+        (30u32, 18u32, 15u32, 9u32),
+        (32u32, 16u32, 16u32, 8u32),
+        (520u32, 16u32, 260u32, 8u32),
+        (522u32, 18u32, 261u32, 9u32),
+        (526u32, 16u32, 263u32, 8u32),
+        (528u32, 16u32, 264u32, 8u32),
+        (530u32, 18u32, 265u32, 9u32),
+        (532u32, 18u32, 266u32, 9u32),
+    ]
+    for dims in cases {
+        let source = image.Image { w: dims.0, h: dims.1, pixels: l4_pattern(dims.0, dims.1) }
+        let fast = image.resize(source, dims.2, dims.3)?
+        let reference = resize_test_i64(source, dims.2, dims.3)?
+        for i in 0..fast.pixels.len() {
+            let a = fast.pixels[i].to_i32()
+            let b = reference.pixels[i].to_i32()
+            let diff = if a >= b { a - b } else { b - a }
+            assert diff <= 1
+        }
+    }
+}
+
+test "2x speculative opaque path falls back cleanly on a single translucent pixel" {
+    let w: u32 = 34
+    let h: u32 = 18
+    let opaque_out = image.resize(image.Image { w, h, pixels: l4_pattern(w, h) }, 17, 9)?
+    // Alpha 254 at the right corners rounds identically to opaque Q7; 252 distinguishes fallback.
+    let spots = [
+        (0u32, 0u32, 0u8),
+        (33u32, 0u32, 252u8),
+        (17u32, 9u32, 128u8),
+        (1u32, 16u32, 1u8),
+        (32u32, 16u32, 200u8),
+        (33u32, 17u32, 252u8),
+    ]
+    for spot in spots {
+        let pixels: Vec<u8> = l4_pattern(w, h)
+        let idx = (spot.1.to_u64() * w.to_u64() + spot.0.to_u64()) * 4 + 3
+        pixels[idx] = spot.2
+        let source = image.Image { w, h, pixels: move pixels }
+        let fast = image.resize(source, 17, 9)?
+        let reference = resize_test_i64(source, 17, 9)?
+        assert !std.bytes.eq(fast.pixels, opaque_out.pixels)
+        assert std.bytes.eq(fast.pixels, reference.pixels)
+    }
+
+    // Second-strip alpha probe: (527, 9) lies beyond both first 256-px staged
+    // spans and outside the 8-pixel right edge check.
+    let sw: u32 = 538
+    let sh: u32 = 18
+    let spx: Vec<u8> = Vec.with_capacity_u8(sw.to_u64() * sh.to_u64() * 4)
+    for _ in 0..sw * sh {
+        spx.push(0u8); spx.push(0u8); spx.push(0u8); spx.push(255u8)
+    }
+    spx[(9u64 * sw.to_u64() + 527u64) * 4 + 3] = 0u8
+    let ssrc = image.Image { w: sw, h: sh, pixels: move spx }
+    let sfast = image.resize(ssrc, 269, 9)?
+    let sref = resize_test_i64(ssrc, 269, 9)?
+    assert sfast.pixels[(4u64 * 269u64 + 263u64) * 4 + 3] == 204u8
+    assert std.bytes.eq(sfast.pixels, sref.pixels)
+}
+
+test "2x resize preserves zeroed RGB for alpha-0 and exact clamping under Lanczos ringing" {
+    let w: u32 = 24
+    let h: u32 = 24
+    let zero_px: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for _ in 0..w * h {
+        zero_px.push(255u8); zero_px.push(128u8); zero_px.push(64u8); zero_px.push(0u8)
+    }
+    let z_out = image.resize(image.Image { w, h, pixels: move zero_px }, 12, 12)?
+    for i in 0..z_out.pixels.len() { assert z_out.pixels[i] == 0u8 }
+
+    // Mixed-alpha checkerboard stays in range after rounding; keep exact parity.
+    let ring_px: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let v = if ((x + y) & 1) == 0 { 0u8 } else { 255u8 }
+            let a = if ((x ^ y) & 3) == 0 { 1u8 } else if ((x ^ y) & 3) == 1 { 0u8 } else { 255u8 }
+            ring_px.push(v); ring_px.push(255u8 - v); ring_px.push(v); ring_px.push(a)
+        }
+    }
+    let ring_src = image.Image { w, h, pixels: move ring_px }
+    let fast = image.resize(ring_src, 12, 12)?
+    let reference = resize_test_i64(ring_src, 12, 12)?
+    assert std.bytes.eq(fast.pixels, reference.pixels)
+
+    // Vertical step at x = 12 forces both negative (-498) and >255*a (33138)
+    // premultiplied ringing before clamping at output (4, 0) (and mirrored at (7, 0)).
+    let step_px: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() * 4)
+    for _y in 0..h {
+        for x in 0..w {
+            let v = if x < 12 { 0u8 } else { 255u8 }
+            step_px.push(v); step_px.push(255u8 - v); step_px.push(v); step_px.push(128u8)
+        }
+    }
+    let step_src = image.Image { w, h, pixels: move step_px }
+    let step_fast = image.resize(step_src, 12, 12)?
+    let step_ref = resize_test_i64(step_src, 12, 12)?
+    assert std.bytes.eq(step_fast.pixels, step_ref.pixels)
+    let p4 = 4u64 * 4u64
+    assert step_fast.pixels[p4] == 0u8 && step_fast.pixels[p4 + 1] == 255u8
+    assert step_fast.pixels[p4 + 2] == 0u8 && step_fast.pixels[p4 + 3] == 128u8
+    let p7 = 7u64 * 4u64
+    assert step_fast.pixels[p7] == 255u8 && step_fast.pixels[p7 + 1] == 0u8
+    assert step_fast.pixels[p7 + 2] == 255u8 && step_fast.pixels[p7 + 3] == 128u8
+}
+
+priv fn l4_mixed_pattern(width: u32, height: u32, seed: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.with_capacity_u8(width.to_u64() * height.to_u64() * 4)
+    let alphas: [u8; 6] = [0u8, 1u8, 127u8, 128u8, 254u8, 255u8]
+    for y in 0..height {
+        for x in 0..width {
+            let h = x * 73 + y * 41 + seed * 19
+            pixels.push((h & 255).to_u8())
+            pixels.push(((h * 3 + 57) & 255).to_u8())
+            pixels.push(((h * 5 + 143) & 255).to_u8())
+            pixels.push(alphas[((x + y * 3 + seed) % 6).to_u64()])
+        }
+    }
+    pixels
+}
+
+priv fn l4_check_resize(src: view image.Image, dw: u32, dh: u32, allow_q7: bool) fails { image.Error } {
+    let fast = image.resize(src, dw, dh)?
+    let reference = resize_test_i64(src, dw, dh)?
+    assert fast.w == dw && fast.h == dh
+    if allow_q7 {
+        for i in 0..fast.pixels.len() {
+            let a = fast.pixels[i].to_i32()
+            let b = reference.pixels[i].to_i32()
+            let d = if a >= b { a - b } else { b - a }
+            assert d <= 1
+        }
+    } else {
+        assert std.bytes.eq(fast.pixels, reference.pixels)
+    }
+}
+
+test "split16 resize edge widths and heights match Q28 reference for opaque and alpha" {
+    let pairs: [(u32, u32, u32, u32); 18] = [
+        (1, 1, 1, 1),
+        (1, 17, 1, 9),
+        (17, 1, 9, 1),
+        (2, 3, 5, 7),
+        (3, 2, 1, 1),
+        (5, 7, 3, 5),
+        (7, 8, 5, 3),
+        (8, 9, 16, 17),
+        (9, 15, 3, 5),
+        (15, 16, 7, 9),
+        (16, 17, 32, 33),
+        (17, 31, 8, 15),
+        (31, 32, 15, 16),
+        (32, 33, 17, 15),
+        (33, 31, 16, 17),
+        (33, 33, 1, 1),
+        (17, 19, 34, 38),
+        (135, 15, 131, 9),
+    ]
+    for i in 0..18u64 {
+        let p = pairs[i]
+        let is_2x = p.0 == p.2 * 2 && p.1 == p.3 * 2
+        let opq = image.Image { w: p.0, h: p.1, pixels: l4_pattern(p.0, p.1) }
+        l4_check_resize(opq, p.2, p.3, is_2x)?
+        let mix = image.Image { w: p.0, h: p.1, pixels: l4_mixed_pattern(p.0, p.1, i.to_u32() + 1) }
+        l4_check_resize(mix, p.2, p.3, false)?
+    }
+    // Tap count sweep (covers nq = 2..9) and exact 2x upscale staged q2 path.
+    let src_w = image.Image { w: 120, h: 12, pixels: l4_mixed_pattern(120, 12, 99) }
+    for dw in [20u32, 24u32, 30u32, 36u32, 40u32, 48u32, 60u32, 80u32, 100u32] {
+        l4_check_resize(src_w, dw, 8, false)?
+    }
+    let up_o = image.Image { w: 32, h: 12, pixels: l4_pattern(32, 12) }
+    l4_check_resize(up_o, 64, 24, false)?
+    let up_a = image.Image { w: 32, h: 12, pixels: l4_mixed_pattern(32, 12, 7) }
+    l4_check_resize(up_a, 64, 24, false)?
+}
+
+test "split16 speculative opaque fallback transparent RGB and checkerboard parity" {
+    let cases: [(u32, u32, u32, u32); 3] = [
+        (45, 17, 15, 9),
+        (65, 21, 21, 7),
+        (19, 19, 38, 38),
+    ]
+    for ci in 0..3u64 {
+        let c = cases[ci]
+        let sw = c.0; let sh = c.1; let dw = c.2; let dh = c.3
+        for pos in [(0u32, 0u32), (sw - 1, 0u32), (0u32, sh - 1), (sw - 1, sh - 1), (sw / 2, sh - 1)] {
+            let px = l4_pattern(sw, sh)
+            let idx = (pos.1.to_u64() * sw.to_u64() + pos.0.to_u64()) * 4 + 3
+            px[idx] = if (pos.0 & 1) == 0 { 0u8 } else { 128u8 }
+            let img = image.Image { w: sw, h: sh, pixels: move px }
+            l4_check_resize(img, dw, dh, false)?
+        }
+    }
+    // Non-zero RGB with alpha == 0 across split16 downscale and upscale.
+    for dims in [(33u32, 17u32, 11u32, 7u32), (17u32, 15u32, 34u32, 30u32)] {
+        let zpx: Vec<u8> = Vec.with_capacity_u8(dims.0.to_u64() * dims.1.to_u64() * 4)
+        for _ in 0..dims.0 * dims.1 {
+            zpx.push(255u8); zpx.push(137u8); zpx.push(42u8); zpx.push(0u8)
+        }
+        let zsrc = image.Image { w: dims.0, h: dims.1, pixels: move zpx }
+        let zout = image.resize(zsrc, dims.2, dims.3)?
+        for i in 0..zout.pixels.len() { assert zout.pixels[i] == 0u8 }
+        l4_check_resize(zsrc, dims.2, dims.3, false)?
+    }
+    // Checkerboard 0/255 opaque and mixed-alpha + full alpha 0..=255 gradient.
+    let cpx_o: Vec<u8> = Vec.with_capacity_u8(33u64 * 33u64 * 4)
+    let cpx_a: Vec<u8> = Vec.with_capacity_u8(33u64 * 33u64 * 4)
+    for y in 0..33u32 {
+        for x in 0..33u32 {
+            let v = if ((x + y) & 1) == 0 { 0u8 } else { 255u8 }
+            cpx_o.push(v); cpx_o.push(255u8 - v); cpx_o.push(v); cpx_o.push(255u8)
+            let a = if (x & 3) == 0 { 0u8 } else if (x & 3) == 1 { 1u8 } else if (x & 3) == 2 { 254u8 } else { 255u8 }
+            cpx_a.push(v); cpx_a.push(255u8 - v); cpx_a.push(v); cpx_a.push(a)
+        }
+    }
+    l4_check_resize(image.Image { w: 33, h: 33, pixels: move cpx_o }, 11, 13, false)?
+    l4_check_resize(image.Image { w: 33, h: 33, pixels: move cpx_a }, 11, 13, false)?
+    let gpx: Vec<u8> = Vec.with_capacity_u8(256u64 * 8u64 * 4)
+    for y in 0..8u32 {
+        for x in 0..256u32 {
+            gpx.push(((x * 7 + y * 31) & 255).to_u8())
+            gpx.push(((255 - x + y * 17) & 255).to_u8())
+            gpx.push(((x * 13 + y * 5) & 255).to_u8())
+            gpx.push(x.to_u8())
+        }
+    }
+    let gsrc = image.Image { w: 256, h: 8, pixels: move gpx }
+    l4_check_resize(gsrc, 128, 8, false)?
+    l4_check_resize(gsrc, 170, 8, false)?
+}
+
+test "l4 resize/resample bare helpers guard overflow and unpremul max i32" {
+    let umax: u64 = 0xffff_ffff_ffff_ffffu64
+    let dst_u8: [u8; 32] = [0u8; 32]
+    let dst_i32_a: [i32; 32] = [0i32; 32]
+    let dst_i32_b: [i32; 32] = [0i32; 32]
+    let z_i16: [i16; 1] = [0i16; 1]
+    let z_i32: [i32; 1] = [0i32; 1]
+    let empty_i16: [i16] = z_i16[0..0]
+    let empty_i32: [i32] = z_i32[0..0]
+    assert image.opaque_fast(b"")
+    assert image.opaque_fast(b"\x01\x02\x03")
+    assert image.opaque_fast(b"\x01\x02\x03\xff")
+    assert !image.opaque_fast(b"\x01\x02\x03\xfe")
+    let big_op: [u8; 164] = [255u8; 164]
+    assert image.opaque_fast(big_op)
+    big_op[163] = 254u8
+    assert !image.opaque_fast(big_op)
+    big_op[163] = 255u8
+    big_op[131] = 0u8
+    assert !image.opaque_fast(big_op)
+    big_op[131] = 255u8
+    big_op[127] = 128u8
+    assert !image.opaque_fast(big_op)
+    assert image.horiz_2x_sym4_q14(b"", b"", umax, mut dst_u8, 0)
+    assert image.horiz_2x_sym8_q14(b"", b"", umax, mut dst_u8, 0)
+    assert image.horiz_2x_sym10_q14(b"", b"", umax / 32, mut dst_u8, 0)
+    image.vert_gen_acc2(b"", b"", 1, 1, umax, true, mut dst_i32_a)
+    image.vert_sym_acc4(b"", b"", b"", b"", 1, 1, umax, true, mut dst_i32_a)
+    image.vert_strip_emit_q22(empty_i32, umax, mut dst_u8, 0)
+    let pm_lin: [u8; 64] = [0u8; 64]
+    let cache_u8: [u8; 128] = [0x5au8; 128]
+    image.stage_row_alpha_lin(b"", umax, mut pm_lin)
+    assert image.load_alpha_pairs16(b"", umax).to_array()[0] == 0
+    assert image.split16_slot(7, 0, 0) == 0
+    assert image.split16_slot(7, 4, 3) == 3
+    assert image.split16_slot(7, 5, 0) == 2 && image.split16_slot(12, 4, 0) == 0
+    let src_i16: [i16; 32] = [0i16; 32]
+    let bad_w: [image.Window; 1] = [image.Window { start: 0, count: 1, offset: 0 }]
+    let qoff: [u32; 1] = [0]
+    let dst_pairs: [u8; 32] = [0x5au8; 32]
+    let p_row4: [u8; 4] = [100u8, 150u8, 200u8, 255u8]
+    let p_wt1: [i32; 1] = [1i32 << 22]
+    let p_row8: [u8; 8] = [10u8, 20u8, 30u8, 255u8, 30u8, 40u8, 50u8, 255u8]
+    let p_wt2: [i32; 2] = [1i32 << 21, 1i32 << 21]
+    let p_pw8: [i32; 8] = [1i32 << 21; 8]
+    let w1_c2: [image.Window; 1] = [image.Window { start: 0, count: 2, offset: 0 }]
+    // Non-empty valid inputs/weights so removing the destination-offset guard mutates dst_pairs (dlim = 28).
+    image.horiz_4rows_pairs(p_row4, p_row4, p_row4, p_row4, bad_w, p_wt1, empty_i32, qoff, mut dst_pairs, umax, 0, 0, 0)
+    image.horiz_4rows_pairs(p_row4, p_row4, p_row4, p_row4, bad_w, p_wt1, empty_i32, qoff, mut dst_pairs, 0, 29, 0, 0)
+    image.horiz_4rows_pairs(p_row8, p_row8, p_row8, p_row8, w1_c2, p_wt2, p_pw8, qoff, mut dst_pairs, 0, 0, 29, 0)
+    image.horiz_4rows_pairs(p_row8, p_row8, p_row8, p_row8, w1_c2, p_wt2, p_pw8, qoff, mut dst_pairs, 0, 0, 0, umax)
+    // Short dst (width = 1, dlen = 3 -> width > dlen / 4) also leaves sentinels intact.
+    let dst_pairs_short: [u8; 3] = [0x5au8; 3]
+    image.horiz_4rows_pairs(p_row4, p_row4, p_row4, p_row4, bad_w, p_wt1, empty_i32, qoff, mut dst_pairs_short, 0, 0, 0, 0)
+    for i in 0..32u64 { assert dst_pairs[i] == 0x5au8 }
+    for i in 0..3u64 { assert dst_pairs_short[i] == 0x5au8 }
+    // Positive control: identical inputs with in-bounds offsets write expected pixels.
+    let dst_pairs_ok: [u8; 32] = [0x5au8; 32]
+    image.horiz_4rows_pairs(p_row4, p_row4, p_row4, p_row4, bad_w, p_wt1, empty_i32, qoff, mut dst_pairs_ok, 0, 4, 8, 28)
+    assert dst_pairs_ok[0] == 100u8 && dst_pairs_ok[1] == 150u8 && dst_pairs_ok[2] == 200u8 && dst_pairs_ok[3] == 255u8
+    assert dst_pairs_ok[28] == 100u8 && dst_pairs_ok[31] == 255u8
+    let dst_pairs_ok2: [u8; 32] = [0x5au8; 32]
+    image.horiz_4rows_pairs(p_row8, p_row8, p_row8, p_row8, w1_c2, p_wt2, p_pw8, qoff, mut dst_pairs_ok2, 0, 4, 8, 28)
+    assert dst_pairs_ok2[0] == 20u8 && dst_pairs_ok2[1] == 30u8 && dst_pairs_ok2[2] == 40u8 && dst_pairs_ok2[3] == 255u8
+    assert dst_pairs_ok2[28] == 20u8 && dst_pairs_ok2[31] == 255u8
+    let w4_c4: [image.Window; 4] = [
+        image.Window { start: 0, count: 4, offset: 0 }, image.Window { start: 0, count: 4, offset: 0 },
+        image.Window { start: 0, count: 4, offset: 0 }, image.Window { start: 0, count: 4, offset: 0 },
+    ]
+    let w4_c5: [image.Window; 4] = [
+        image.Window { start: 0, count: 5, offset: 0 }, image.Window { start: 0, count: 5, offset: 0 },
+        image.Window { start: 0, count: 5, offset: 0 }, image.Window { start: 0, count: 5, offset: 0 },
+    ]
+    let qoff4: [u32; 4] = [0, 0, 0, 0]
+    let qoff4_hi: [u32; 4] = [1, 1, 1, 1]
+    let row64: [u8; 64] = [1u8; 64]
+    let cache_short: [u8; 63] = [0x5au8; 63]
+    image.horiz_4rows_split16_opaque(row64, row64, row64, row64, 0, w4_c4, src_i16, src_i16, qoff4, 4, mut cache_short, 0, 0, 0, 0)
+    image.horiz_4rows_split16_opaque(row64, row64, row64, row64, 0, w4_c5, src_i16, src_i16, qoff4, 4, mut cache_short, 0, 0, 0, 0)
+    image.horiz_4rows_split16_alpha(row64, row64, row64, row64, 0, w4_c4, src_i16, qoff4, 4, mut cache_short, 0, 0, 0, 0)
+    image.horiz_4rows_split16_alpha(row64, row64, row64, row64, 0, w4_c5, src_i16, qoff4, 4, mut cache_short, 0, 0, 0, 0)
+    for i in 0..63u64 { assert cache_short[i] == 0x5au8 }
+    image.horiz_4rows_split16_opaque(b"", b"", b"", b"", 5, bad_w, empty_i16, src_i16[0..0], qoff, 1, mut cache_u8, 0, 0, 0, 0)
+    image.horiz_4rows_split16_alpha(b"", b"", b"", b"", 5, bad_w, src_i16[0..0], qoff, 1, mut cache_u8, 0, 0, 0, 0)
+    image.horiz_4rows_split16_opaque(row64, row64, row64, row64, 0, w4_c4, src_i16[0..3], src_i16[0..8], qoff4, 4, mut cache_u8, 0, 0, 0, 0)
+    image.horiz_4rows_split16_opaque(row64, row64, row64, row64, 0, w4_c5, src_i16[0..4], src_i16, qoff4_hi, 4, mut cache_u8, 0, 0, 0, 0)
+    image.horiz_4rows_split16_alpha(row64, row64, row64, row64, 0, w4_c4, src_i16[0..15], qoff4, 4, mut cache_u8, 0, 0, 0, 0)
+    image.horiz_4rows_split16_alpha(row64, row64, row64, row64, 0, w4_c5, src_i16, qoff4_hi, 4, mut cache_u8, 0, 0, 0, 0)
+    image.horiz_4rows_split16_opaque(row64, row64, row64, row64, 0, w4_c4, src_i16[0..3], src_i16[0..15], qoff4, 4, mut cache_u8, 0, 0, 0, 0)
+    image.horiz_1row_split16_opaque(b"", 5, bad_w, empty_i16, src_i16[0..0], qoff, false, 1, mut cache_u8, 0)
+    image.horiz_1row_split16_alpha(b"", b"", 5, bad_w, empty_i16, src_i16[0..0], qoff, false, 1, mut cache_u8, 0)
+    image.horiz_4rows_split16_opaque(b"", b"", b"", b"", 0, bad_w, empty_i16, src_i16, qoff, 1, mut cache_u8, umax, 0, 0, 0)
+    for i in 0..128u64 { assert cache_u8[i] == 0x5au8 }
+    let dst_unp: [u8; 32] = [0x5au8; 32]
+    let dst_unp_short: [u8; 31] = [0x5au8; 31]
+    image.emit_unpremul_i32_strip(empty_i32, umax, mut dst_unp)
+    image.emit_unpremul_i32_strip(dst_i32_a, 0, mut dst_unp)
+    image.emit_unpremul_i32_strip(dst_i32_a, 1, mut dst_unp_short)
+    for i in 0..32u64 { assert dst_unp[i] == 0x5au8 }
+    for i in 0..31u64 { assert dst_unp_short[i] == 0x5au8 }
+    let v_i32_a: [i32; 32] = [0x5a5a_5a5ai32; 32]
+    let v_i32_b: [i32; 32] = [0x5a5a_5a5ai32; 32]
+    let v_u8: [u8; 32] = [0x5au8; 32]
+    let w16_z = std.simd.i16x16.splat(0)
+    image.vert_split16_acc6_il(b"", umax, 0, 0, 0, 0, 0, w16_z, w16_z, w16_z, umax, true, mut v_i32_a, mut v_i32_b)
+    image.vert_split16_acc6_il(cache_u8, 0, 0, 0, 0, 0, 0, w16_z, w16_z, w16_z, 3, true, mut v_i32_a, mut v_i32_b)
+    image.vert_split16_acc2_il(b"", umax, 0, 1, 1, umax, true, mut v_i32_a, mut v_i32_b)
+    image.vert_split16_acc2_il(cache_u8, 0, 0, 1, 1, 3, true, mut v_i32_a, mut v_i32_b)
+    image.vert_split16_emit_strip(dst_i32_a[0..0], dst_i32_b[0..0], umax, true, mut v_u8)
+    image.vert_split16_emit_strip(dst_i32_a, dst_i32_b, 3, true, mut v_u8)
+    image.vert_split16_6_row_opaque(b"", umax, 0, 0, 0, 0, 0, w16_z, w16_z, w16_z, umax, mut v_u8)
+    image.vert_split16_6_row_opaque(cache_u8, 0, 0, 0, 0, 0, 0, w16_z, w16_z, w16_z, 3, mut v_u8)
+    image.vert_split16_6_row_alpha(b"", umax, 0, 0, 0, 0, 0, w16_z, w16_z, w16_z, umax, mut v_u8)
+    image.vert_split16_6_row_alpha(cache_u8, 0, 0, 0, 0, 0, 0, w16_z, w16_z, w16_z, 3, mut v_u8)
+    for i in 0..32u64 {
+        assert v_i32_a[i] == 0x5a5a_5a5ai32 && v_i32_b[i] == 0x5a5a_5a5ai32 && v_u8[i] == 0x5au8
+    }
+    // vert_split16_scalar_tail_il must reject wrapped t_at[t] + px_off, short tap slices, and short out_row/cache
+    let wt1: [i16; 1] = [1i16]
+    let tat_wrap: [u64; 1] = [umax - 63u64]
+    let tat_ok: [u64; 1] = [0u64]
+    let out_guard: [u8; 20] = [0x5au8; 20]
+    image.vert_split16_scalar_tail_il(cache_u8, tat_wrap, wt1, 1, 4, 5, true, mut out_guard)
+    assert out_guard[16] == 0x5au8 && out_guard[19] == 0x5au8
+    image.vert_split16_scalar_tail_il(cache_u8, tat_ok, wt1, 2, 4, 5, true, mut out_guard)
+    assert out_guard[16] == 0x5au8
+    let out_short: [u8; 16] = [0x5au8; 16]
+    image.vert_split16_scalar_tail_il(cache_u8, tat_ok, wt1, 1, 4, 5, true, mut out_short)
+    assert out_short[12] == 0x5au8
+    image.vert_split16_scalar_tail_il(cache_u8[0..127], tat_ok, wt1, 1, 4, 5, true, mut out_guard)
+    assert out_guard[16] == 0x5au8
+    let out4: [u8; 4] = [0x5au8; 4]
+    image.vert_split16_scalar_tail_il(b"", tat_ok[0..0], wt1[0..0], 0, 0, 2, true, mut out4)
+    assert out4[0] == 0x5au8
+    // unpremul_lanes8 must not wrap pos + half near i32::MAX and must stay 0 for alpha == 0
+    let ac = std.simd.i32x8.from_array([255, 255, 255, 255, 2, 2, 2, 2])
+    let inv = std.simd.f32x8.from_array([1.0f32 / 255.0f32, 1.0f32 / 255.0f32, 1.0f32 / 255.0f32, 1.0f32 / 255.0f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32])
+    let vv = std.simd.i32x8.from_array([2_147_483_521, 2_147_483_647, -100, 255, 2_147_483_647, 0, 1, 2])
+    let q = image.unpremul_lanes8(vv, inv, ac).to_array()
+    assert q[0] == 255 && q[1] == 255 && q[2] == 0 && q[3] == 255
+    assert q[4] == 255 && q[5] == 0 && q[6] == 1 && q[7] == 2
+    let acz = std.simd.i32x8.from_array([0, 0, 0, 0, -5, -5, -5, -5])
+    let invz = std.simd.f32x8.splat(1.0f32)
+    let qz = image.unpremul_lanes8(vv, invz, acz).to_array()
+    assert qz[0] == 0 && qz[1] == 0 && qz[2] == 0 && qz[3] == 0 && qz[4] == 0
+    let imin: i32 = -2_147_483_647i32 - 1i32
+    let achi = std.simd.i32x8.from_array([256, 256, 256, 256, 2_147_483_647, 2_147_483_647, 2_147_483_647, 2_147_483_647])
+    let inv255 = std.simd.f32x8.splat(1.0f32 / 255.0f32)
+    let vmin = std.simd.i32x8.from_array([imin, 65025, 2_147_483_647, 0, imin, -1, 0, 255])
+    let qhi = image.unpremul_lanes8(vmin, inv255, achi).to_array()
+    assert qhi[0] == 0 && qhi[1] == 255 && qhi[2] == 255 && qhi[3] == 255
+    assert qhi[4] == 0 && qhi[5] == 0 && qhi[6] == 0 && qhi[7] == 255
+    let qzmin = image.unpremul_lanes8(vmin, invz, acz).to_array()
+    assert qzmin[0] == 0 && qzmin[4] == 0
+    // try_resize_split16 degenerate & overflow bounds return .None cleanly
+    let ek = image.Kernel {
+        windows: [], weights: [], weights_i16: [], quad_weights: [], quad_offset: [],
+        max_count: 0, max_norm: 0, i16_ok: true, has_quads: false,
+    }
+    let img0 = image.Image { w: 1, h: 1, pixels: [255, 0, 0, 255] }
+    let r0: Option<image.Image> = image.try_resize_split16(img0, 1, 1, 4, .Opaque, ek, ek)?
+    assert r0 is .None
+    let ek1 = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 0 }], weights: [], weights_i16: [],
+        quad_weights: [], quad_offset: [], max_count: 1, max_norm: 0, i16_ok: true, has_quads: false,
+    }
+    let r1: Option<image.Image> = image.try_resize_split16(img0, 0, 1, 0, .Opaque, ek1, ek1)?
+    assert r1 is .None
+    let r2: Option<image.Image> = image.try_resize_split16(img0, 0xffff_ffffu32, 1, 4, .Opaque, ek1, ek1)?
+    assert r2 is .None
+    let r3: Option<image.Image> = image.try_resize_split16(img0, 1, 1, 4, .SpeculativeOpaque, ek1, ek1)?
+    assert r3 is .None
+    let ek_ovf = image.Kernel {
+        windows: [image.Window { start: 0xffff_ffffu32, offset: 0, count: 2 }], weights: [], weights_i16: [1, 1],
+        quad_weights: [], quad_offset: [], max_count: 2, max_norm: 0, i16_ok: true, has_quads: false,
+    }
+    let r4: Option<image.Image> = image.try_resize_split16(img0, 1, 1, 4, .Opaque, ek_ovf, ek_ovf)?
+    assert r4 is .None
+    // Direct guard tests for split16_px_off, u8x32_to_i16x16, store_split16_pair, store_split16_one
+    assert image.split16_px_off(0) == 0 && image.split16_px_off(3) == 24 && image.split16_px_off(4) == 64
+    let _ = image.split16_px_off(umax)
+    let raw32 = std.simd.u8x32.splat(0x01u8)
+    assert image.u8x32_to_i16x16(raw32).to_array()[0] == 0x0101i16
+    let z8 = std.simd.i32x8.splat(0x1234_5678i32)
+    let z4 = std.simd.i32x4.splat(0x1234_5678i32)
+    let tiny39: [u8; 39] = [0x5au8; 39]
+    image.store_split16_pair(z8, mut tiny39, 0, 0)
+    image.store_split16_one(z4, mut tiny39, 0)
+    assert tiny39[0] == 0x5au8
+    let buf40: [u8; 40] = [0x5au8; 40]
+    image.store_split16_pair(z8, mut buf40, 1, 0)
+    image.store_split16_pair(z8, mut buf40, 0, umax)
+    image.store_split16_one(z4, mut buf40, 1)
+    image.store_split16_one(z4, mut buf40, umax)
+    assert buf40[0] == 0x5au8
+    image.store_split16_one(z4, mut buf40, 0)
+    assert buf40[0] == 0x78u8
+    // opaque_fast across 4096 / 128 / 32 / 4 byte chunk boundaries
+    let big: Vec<u8> = Vec.filled(4260, 255u8)
+    assert image.opaque_fast(big.view_of())
+    for off in [4095u64, 4223u64, 4255u64, 4259u64] {
+        big[off] = 254u8
+        assert !image.opaque_fast(big.view_of())
+        big[off] = 255u8
+    }
+}
+
+test "w4 odd sizes 1..=35 zero dims alpha 0/128/255 and all 8 filters" {
+    let filters: [image.Filter; 8] = [
+        .Nearest, .Box, .Bilinear, .Hamming, .Bicubic, .Lanczos, .Mks2013, .Mks2021,
+    ]
+    let valid1 = image.Image { w: 4, h: 4, pixels: Vec.filled(64, 255u8) }
+    let empty0x = image.Image { w: 0, h: 4, pixels: [] }
+    let emptyx0 = image.Image { w: 4, h: 0, pixels: [] }
+    let z_r0: Result<image.Image, image.Error> = try { .Ok(image.resize(empty0x, 4, 4)?) } catch { err => .Err(err) }
+    let z_r1: Result<image.Image, image.Error> = try { .Ok(image.resize(emptyx0, 4, 4)?) } catch { err => .Err(err) }
+    let z_r2: Result<image.Image, image.Error> = try { .Ok(image.resize(valid1, 0, 4)?) } catch { err => .Err(err) }
+    let z_r3: Result<image.Image, image.Error> = try { .Ok(image.resize(valid1, 4, 0)?) } catch { err => .Err(err) }
+    assert (z_r0 is .Err(.Unsupported)) && (z_r1 is .Err(.Unsupported)) && (z_r2 is .Err(.Unsupported)) && (z_r3 is .Err(.Unsupported))
+    for fi in 0..8u64 {
+        let f = filters[fi]
+        let s0: Result<image.Image, image.Error> = try { .Ok(image.resample(empty0x, 4, 4, f)?) } catch { err => .Err(err) }
+        let s1: Result<image.Image, image.Error> = try { .Ok(image.resample(emptyx0, 4, 4, f)?) } catch { err => .Err(err) }
+        let s2: Result<image.Image, image.Error> = try { .Ok(image.resample(valid1, 0, 4, f)?) } catch { err => .Err(err) }
+        let s3: Result<image.Image, image.Error> = try { .Ok(image.resample(valid1, 4, 0, f)?) } catch { err => .Err(err) }
+        assert (s0 is .Err(.Unsupported)) && (s1 is .Err(.Unsupported)) && (s2 is .Err(.Unsupported)) && (s3 is .Err(.Unsupported))
+    }
+    let n: u32 = 1
+    while n <= 35 {
+        for alpha in [0u8, 128u8, 255u8] {
+            let px: Vec<u8> = Vec.with_capacity_u8(n.to_u64() * 5 * 4)
+            for y in 0..5u32 {
+                for x in 0..n {
+                    px.push(((x * 17 + y * 31 + 13) & 255).to_u8())
+                    px.push(((x * 41 + y * 7 + 59) & 255).to_u8())
+                    px.push(((x * 9 + y * 53 + 197) & 255).to_u8())
+                    px.push(alpha)
+                }
+            }
+            let src = image.Image { w: n, h: 5, pixels: move px }
+            let dw: u32 = if n == 1 { 3 } else if (n & 1) == 1 { n + 2 } else { n / 2 }
+            let dh: u32 = n
+            l4_check_resize(src, dw, dh, false)?
+            let rz = image.resize(src, dw, dh)?
+            assert rz.w == dw && rz.h == dh && rz.pixels.len() == dw.to_u64() * dh.to_u64() * 4
+            if alpha == 0 {
+                for i in 0..rz.pixels.len() { assert rz.pixels[i] == 0 }
+            }
+            if alpha == 255 {
+                let p: u64 = 0
+                while p < rz.pixels.len() { assert rz.pixels[p + 3] == 255; p += 4 }
+            }
+            if (n & 3) == 1 || n == 35 {
+                for fi in 0..8u64 {
+                    let rs = image.resample(src, dw, dh, filters[fi])?
+                    assert rs.w == dw && rs.h == dh && rs.pixels.len() == dw.to_u64() * dh.to_u64() * 4
+                    if alpha == 0 {
+                        let p: u64 = 0
+                        while p < rs.pixels.len() { assert rs.pixels[p + 3] == 0; p += 4 }
+                    }
+                    if alpha == 255 {
+                        let p: u64 = 0
+                        while p < rs.pixels.len() { assert rs.pixels[p + 3] == 255; p += 4 }
+                    }
+                }
+            }
+        }
+        n += 1
+    }
+}
+
+test "try_resize_split16 rejects malformed direct-call horizontal quad and vertical weight spans" {
+    let img1 = image.Image { w: 1, h: 1, pixels: [255u8, 10u8, 20u8, 255u8] }
+    let img2 = image.Image { w: 2, h: 1, pixels: [255u8, 10u8, 20u8, 255u8, 30u8, 40u8, 50u8, 255u8] }
+    let img4 = image.Image { w: 4, h: 4, pixels: Vec.filled(64, 255u8) }
+    let img4a = image.Image { w: 4, h: 4, pixels: Vec.filled(64, 128u8) }
+    let vk1 = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    let hk_ok = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    // Positive control.
+    match image.try_resize_split16(img1, 1, 1, 4, .Opaque, hk_ok, vk1)? {
+        .Some(out) => {
+            assert out.pixels[0] == 255u8 && out.pixels[1] == 10u8 && out.pixels[2] == 20u8 && out.pixels[3] == 255u8
+        },
+        .None => assert false,
+    }
+    // Out-of-bounds horizontal scalar weight offset, wrapping offset, and short weight slice.
+    let hk_oob = image.Kernel {
+        windows: [image.Window { start: 0, offset: 1, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    let hk_wrap = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0xffff_ffffu32, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    let hk_short = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 2 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: 2, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    assert (image.try_resize_split16(img1, 1, 1, 4, .Opaque, hk_oob, vk1)?) is .None
+    assert (image.try_resize_split16(img1, 1, 1, 4, .Alpha, hk_oob, vk1)?) is .None
+    assert (image.try_resize_split16(img1, 1, 1, 4, .Opaque, hk_wrap, vk1)?) is .None
+    assert (image.try_resize_split16(img2, 1, 1, 4, .Opaque, hk_short, vk1)?) is .None
+    assert (image.try_resize_split16(img2, 1, 1, 4, .Alpha, hk_short, vk1)?) is .None
+    // Out-of-bounds quad_offset on 1-row and 4-row (including use_q2) opaque and alpha paths.
+    let hk_qo_oob = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: Vec.filled(16, 0i16), quad_offset: [1u32],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: true,
+    }
+    let hk_qo_wrap = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: Vec.filled(16, 0i16), quad_offset: [0xffff_ffffu32],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: true,
+    }
+    assert (image.try_resize_split16(img1, 1, 1, 4, .Opaque, hk_qo_oob, vk1)?) is .None
+    assert (image.try_resize_split16(img1, 1, 1, 4, .Alpha, hk_qo_oob, vk1)?) is .None
+    assert (image.try_resize_split16(img1, 1, 1, 4, .Opaque, hk_qo_wrap, vk1)?) is .None
+    let vk4 = image.Kernel {
+        windows: [
+            image.Window { start: 0, offset: 0, count: 4 },
+            image.Window { start: 0, offset: 0, count: 4 },
+            image.Window { start: 0, offset: 0, count: 4 },
+            image.Window { start: 0, offset: 0, count: 4 },
+        ],
+        weights: [], weights_i16: [4096i16, 4096i16, 4096i16, 4096i16],
+        quad_weights: [], quad_offset: [], max_count: 4, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    let hk4_qo_oob = image.Kernel {
+        windows: [
+            image.Window { start: 0, offset: 0, count: 1 },
+            image.Window { start: 1, offset: 0, count: 1 },
+            image.Window { start: 2, offset: 0, count: 1 },
+            image.Window { start: 3, offset: 0, count: 1 },
+        ],
+        weights: [], weights_i16: [16384i16], quad_weights: Vec.filled(16, 0i16),
+        quad_offset: [0u32, 0u32, 0u32, 1u32],
+        max_count: 6, max_norm: 16384, i16_ok: true, has_quads: true,
+    }
+    assert (image.try_resize_split16(img4, 4, 4, 64, .Opaque, hk4_qo_oob, vk4)?) is .None
+    assert (image.try_resize_split16(img4a, 4, 4, 64, .Alpha, hk4_qo_oob, vk4)?) is .None
+    // Out-of-bounds vertical weight offset and source start/count.
+    let vk_oob = image.Kernel {
+        windows: [image.Window { start: 0, offset: 1, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    let vk_src_oob = image.Kernel {
+        windows: [image.Window { start: 1, offset: 0, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    assert (image.try_resize_split16(img1, 1, 1, 4, .Opaque, hk_ok, vk_oob)?) is .None
+    assert (image.try_resize_split16(img1, 1, 1, 4, .Opaque, hk_ok, vk_src_oob)?) is .None
+}
+
+test "try_resize_split16 narrow fallback above 262144 rows and PixelLimit above 1048576" {
+    let h_narrow: u32 = 300_000
+    let h_nu: u64 = h_narrow.to_u64()
+    let mid: u64 = 150_000
+    let last: u64 = h_nu - 1
+    let hk1 = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    let vw: Vec<i16> = Vec.filled(h_nu, 0i16)
+    vw[0] = 4096i16
+    vw[mid] = 8192i16
+    vw[last] = 4096i16
+    let vk_narrow = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: h_narrow }],
+        weights: [], weights_i16: move vw, quad_weights: [], quad_offset: [],
+        max_count: h_narrow, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    let vk_ref = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 3 }],
+        weights: [], weights_i16: [4096i16, 8192i16, 4096i16], quad_weights: [], quad_offset: [],
+        max_count: 3, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    // Opaque 1x300000 -> 1x1 (300000 * 64 > WORK_BUDGET, 300000 * 16 <= WORK_BUDGET) hits narrow fallback.
+    let px_op: Vec<u8> = Vec.filled(h_nu * 4, 255u8)
+    px_op[0] = 40u8; px_op[1] = 100u8; px_op[2] = 200u8; px_op[3] = 255u8
+    px_op[mid * 4] = 80u8; px_op[mid * 4 + 1] = 140u8; px_op[mid * 4 + 2] = 120u8; px_op[mid * 4 + 3] = 255u8
+    px_op[last * 4] = 120u8; px_op[last * 4 + 1] = 180u8; px_op[last * 4 + 2] = 40u8; px_op[last * 4 + 3] = 255u8
+    let img_op = image.Image { w: 1, h: h_narrow, pixels: move px_op }
+    let ref_op_img = image.Image {
+        w: 1, h: 3,
+        pixels: [40u8, 100u8, 200u8, 255u8, 80u8, 140u8, 120u8, 255u8, 120u8, 180u8, 40u8, 255u8],
+    }
+    let ref_op = image.try_resize_split16(ref_op_img, 1, 1, 4, .Opaque, hk1, vk_ref)?
+    let got_op = image.try_resize_split16(img_op, 1, 1, 4, .Opaque, hk1, vk_narrow)?
+    let got_sp = image.try_resize_split16(img_op, 1, 1, 4, .SpeculativeOpaque, hk1, vk_narrow)?
+    match (ref_op, got_op, got_sp) {
+        (.Some(r), .Some(o), .Some(s)) => {
+            assert r.pixels[0] == 80u8 && r.pixels[1] == 140u8 && r.pixels[2] == 120u8 && r.pixels[3] == 255u8
+            for c in 0..4u64 { assert o.pixels[c] == r.pixels[c] && s.pixels[c] == r.pixels[c] }
+        },
+        _ => assert false,
+    }
+    // Alpha 1x300000 -> 1x1 matches normal 1x3 -> 1x1 bit-for-bit; SpeculativeOpaque returns .None.
+    let px_a: Vec<u8> = Vec.filled(h_nu * 4, 255u8)
+    px_a[0] = 200u8; px_a[1] = 50u8; px_a[2] = 100u8; px_a[3] = 128u8
+    px_a[mid * 4] = 20u8; px_a[mid * 4 + 1] = 240u8; px_a[mid * 4 + 2] = 60u8; px_a[mid * 4 + 3] = 64u8
+    px_a[last * 4] = 255u8; px_a[last * 4 + 1] = 10u8; px_a[last * 4 + 2] = 250u8; px_a[last * 4 + 3] = 254u8
+    let img_a = image.Image { w: 1, h: h_narrow, pixels: move px_a }
+    let ref_a_img = image.Image {
+        w: 1, h: 3,
+        pixels: [200u8, 50u8, 100u8, 128u8, 20u8, 240u8, 60u8, 64u8, 255u8, 10u8, 250u8, 254u8],
+    }
+    let ref_a = image.try_resize_split16(ref_a_img, 1, 1, 4, .Alpha, hk1, vk_ref)?
+    let got_a = image.try_resize_split16(img_a, 1, 1, 4, .Alpha, hk1, vk_narrow)?
+    match (ref_a, got_a) {
+        (.Some(r), .Some(o)) => {
+            for c in 0..4u64 { assert o.pixels[c] == r.pixels[c] }
+        },
+        _ => assert false,
+    }
+    assert (image.try_resize_split16(img_a, 1, 1, 4, .SpeculativeOpaque, hk1, vk_narrow)?) is .None
+    // SpeculativeOpaque also detects a translucent row outside the sampled vertical window.
+    let vk_row0_only = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: h_narrow, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    let px_tail_a: Vec<u8> = Vec.filled(h_nu * 4, 255u8)
+    px_tail_a[last * 4 + 3] = 254u8
+    let img_tail_a = image.Image { w: 1, h: h_narrow, pixels: move px_tail_a }
+    assert (image.try_resize_split16(img_tail_a, 1, 1, 4, .SpeculativeOpaque, hk1, vk_row0_only)?) is .None
+    // Multi-block narrow tiling: fit_narrow = 16777216 / (300000 * 16) = 3 -> out_w = 4 splits into 3 + 1.
+    let px4: Vec<u8> = Vec.filled(h_nu * 16, 255u8)
+    for x in 0..4u64 {
+        px4[x * 4] = (10 + x * 50).to_u8()
+        px4[x * 4 + 1] = (20 + x * 40).to_u8()
+        px4[x * 4 + 2] = (30 + x * 30).to_u8()
+        px4[x * 4 + 3] = 255u8
+    }
+    let img4 = image.Image { w: 4, h: h_narrow, pixels: move px4 }
+    let hk4 = image.Kernel {
+        windows: [
+            image.Window { start: 0, offset: 0, count: 1 },
+            image.Window { start: 1, offset: 0, count: 1 },
+            image.Window { start: 2, offset: 0, count: 1 },
+            image.Window { start: 3, offset: 0, count: 1 },
+        ],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    match image.try_resize_split16(img4, 4, 1, 16, .Opaque, hk4, vk_row0_only)? {
+        .Some(out4) => {
+            for x in 0..4u64 {
+                assert out4.pixels[x * 4] == (10 + x * 50).to_u8()
+                assert out4.pixels[x * 4 + 1] == (20 + x * 40).to_u8()
+                assert out4.pixels[x * 4 + 2] == (30 + x * 30).to_u8()
+                assert out4.pixels[x * 4 + 3] == 255u8
+            }
+        },
+        .None => assert false,
+    }
+    // Drop-back branch: sh = 300000, rows = 262144 initially yields p2 = 524288 -> slots = 300000
+    // (fit_quads = 0), then drops back to slots = rows = 262144 (fit_quads = 1, 16 MiB exact).
+    let vk_drop = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: 262_144, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    match image.try_resize_split16(img_op, 1, 1, 4, .Opaque, hk1, vk_drop)? {
+        .Some(od) => {
+            assert od.pixels[0] == 40u8 && od.pixels[1] == 100u8 && od.pixels[2] == 200u8 && od.pixels[3] == 255u8
+        },
+        .None => assert false,
+    }
+    // Malformed weight spans in narrow path return .None.
+    let hk_bad = image.Kernel {
+        windows: [image.Window { start: 0, offset: 1, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    let vk_bad = image.Kernel {
+        windows: [image.Window { start: 0, offset: 1, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: h_narrow, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    assert (image.try_resize_split16(img_op, 1, 1, 4, .Opaque, hk_bad, vk_row0_only)?) is .None
+    assert (image.try_resize_split16_narrow(img_op, 1, 1, 4, .Opaque, hk1, vk_bad)?) is .None
+    // rows = 1_048_577 exceeds WORK_BUDGET / 16 and fails with Error.PixelLimit.
+    let h_over: u32 = 1_048_577
+    let img_over = image.Image { w: 1, h: h_over, pixels: Vec.filled(h_over.to_u64() * 4, 255u8) }
+    let vk_over = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: h_over }],
+        weights: [], weights_i16: Vec.filled(h_over.to_u64(), 0i16),
+        quad_weights: [], quad_offset: [], max_count: h_over, max_norm: 0, i16_ok: true, has_quads: false,
+    }
+    let over_res: Result<Option<image.Image>, image.Error> = try {
+        .Ok(image.try_resize_split16(img_over, 1, 1, 4, .Opaque, hk1, vk_over)?)
+    } catch { err => .Err(err) }
+    assert over_res is .Err(.PixelLimit { w: 1, h: 1 })
+}
+
+test "simd premul4_i16 and pack helpers match scalar lanes and guard slices" {
+    let a = std.simd.i16x16.from_array([1, -2, 3, -4, 5, -6, 7, -8, 100, -100, 200, -200, 0, 1, -1, 16384])
+    let b = std.simd.i16x16.from_array([10, 10, -10, -10, 3, 3, 2, 2, 3, -3, 2, 2, 99, 0, -1, 2])
+    let prod = image.vi16_mul16(a, b).to_array()
+    assert prod[0] == 10i16 && prod[1] == -20i16 && prod[2] == -30i16 && prod[3] == 40i16
+    assert prod[15] == -32768i16
+    let raw_b = image.i16x16_to_u8x32(a).to_array()
+    assert raw_b[0] == 1u8 && raw_b[1] == 0u8 && raw_b[2] == 254u8 && raw_b[3] == 255u8
+    let px = std.simd.u8x16.from_array([
+        255, 128, 1, 0,
+        255, 0, 100, 255,
+        120, 60, 30, 128,
+        17, 254, 99, 1,
+    ])
+    let pm = image.premul4_i16(px).to_array()
+    assert pm[0] == -32768i16 && pm[1] == -32768i16 && pm[2] == -32768i16 && pm[3] == 0i16
+    assert pm[4] == 32257i16 && pm[5] == -32768i16 && pm[6] == -7268i16 && pm[7] == 255i16
+    assert pm[8] == -17408i16 && pm[9] == -25088i16 && pm[10] == -28928i16 && pm[11] == 128i16
+    assert pm[12] == -32751i16 && pm[13] == -32514i16 && pm[14] == -32669i16 && pm[15] == 1i16
+    let lo16 = std.simd.u8x16.splat(0x12u8)
+    let hi16 = std.simd.u8x16.splat(0x34u8)
+    let paired = image.pair_u8x16(lo16, hi16).to_array()
+    assert paired[0] == 0x12u8 && paired[15] == 0x12u8 && paired[16] == 0x34u8 && paired[31] == 0x34u8
+    let d8 = std.simd.i16x8.from_array([1, 2, 3, 4, 5, 6, 7, 8])
+    let d16 = image.dup_i16x8(d8).to_array()
+    assert d16[0] == 1i16 && d16[7] == 8i16 && d16[8] == 1i16 && d16[15] == 8i16
+    let p_a = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7])
+    let p_b = std.simd.i32x8.from_array([8, 9, 10, 11, 252, 253, 254, 255])
+    let pk = image.pack_u8lanes16(p_a, p_b).to_array()
+    assert pk[0] == 0u8 && pk[7] == 7u8 && pk[8] == 8u8 && pk[15] == 255u8
+}
+
+test "vfirst vertical helpers guard invalid spans and produce exact split16" {
+    let sent: u8 = 0x5au8
+    let lo_short = Vec.filled(31, sent)
+    let hi_ok = Vec.filled(64, sent)
+    let lo_ok = Vec.filled(64, sent)
+    let va = std.simd.i32x8.from_array([70000, -70000, 1000, -1000, 32768, -32768, 0, 131072])
+    let vb = std.simd.i32x8.from_array([1, 2, 3, 4, 5, 6, 7, 8])
+    image.store_vfirst_group(va, vb, mut lo_short, mut hi_ok, 0)
+    image.store_vfirst_group(va, vb, mut lo_ok, mut hi_ok, 33)
+    image.store_vfirst_group(va, vb, mut lo_ok, mut hi_ok, 0xffff_ffff_ffff_ffffu64)
+    for i in 0..31u64 { assert lo_short[i] == sent }
+    for i in 0..64u64 { assert lo_ok[i] == sent && hi_ok[i] == sent }
+    image.store_vfirst_group(va, vb, mut lo_ok, mut hi_ok, 0)
+    assert std.bytes.load_u16_le(lo_ok.view_of(), 0).to_i16() == 70000i32.to_u16().to_i16()
+    assert std.bytes.load_u16_le(hi_ok.view_of(), 0).to_i16() == ((70000i32 + 32768) >> 16).to_i16()
+    assert lo_ok[32] == sent && hi_ok[32] == sent
+
+    let w12 = std.simd.i16x16.from_array([2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3])
+    let w34 = std.simd.i16x16.from_array([5, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, 7])
+    let w56 = std.simd.i16x16.from_array([11, 13, 11, 13, 11, 13, 11, 13, 11, 13, 11, 13, 11, 13, 11, 13])
+    let u8_src = Vec.filled(6 * 16, 0u8)
+    for r in 0..6u64 {
+        for c in 0..16u64 { u8_src[r * 16 + c] = (r + 1).to_u8() }
+    }
+    let acc = Vec.filled(32, -99i32)
+    let lo_b = Vec.filled(64, sent)
+    let hi_b = Vec.filled(64, sent)
+    image.vert_u8_acc6(u8_src.view_of(), 0, 16, 32, 48, 64, 80, w12, w34, w56, 0, true, mut acc)
+    image.vert_u8_acc6(u8_src.view_of(), 0, 16, 32, 48, 64, 81, w12, w34, w56, 1, true, mut acc)
+    image.vert_u8_acc6(u8_src.view_of(), 0, 16, 32, 48, 64, 80, w12, w34, w56, 1, true, mut acc[0..15])
+    image.vert_u8_acc2(u8_src.view_of(), 0, 81, w12, 1, true, mut acc)
+    image.vert_u8_acc6_store(u8_src.view_of(), 0, 16, 32, 48, 64, 81, w12, w34, w56, 1, true, acc.view_of(), mut lo_b, mut hi_b)
+    image.vert_u8_acc4_store(u8_src.view_of(), 0, 16, 32, 81, w12, w34, 1, false, acc.view_of(), mut lo_b, mut hi_b)
+    for i in 0..64u64 { assert lo_b[i] == sent && hi_b[i] == sent }
+    image.vert_u8_acc4_store(u8_src.view_of(), 0, 16, 32, 80, w12, w34, 1, false, acc[0..15], mut lo_b, mut hi_b)
+    for i in 0..64u64 { assert lo_b[i] == sent && hi_b[i] == sent }
+    image.vert_u8_acc2_store(u8_src.view_of(), 0, 16, w12, 1, true, acc.view_of(), mut lo_b[0..31], mut hi_b)
+    for i in 0..32u64 { assert acc[i] == -99i32 }
+    for i in 0..64u64 { assert lo_b[i] == sent && hi_b[i] == sent }
+
+    // 1*2 + 2*3 + 3*5 + 4*7 + 5*11 + 6*13 = 184
+    image.vert_u8_acc6(u8_src.view_of(), 0, 16, 32, 48, 64, 80, w12, w34, w56, 1, true, mut acc)
+    assert acc[0] == 184i32 && acc[15] == 184i32 && acc[16] == -99i32
+    // + (1*2 + 2*3) = 192
+    image.vert_u8_acc2(u8_src.view_of(), 0, 16, w12, 1, false, mut acc)
+    assert acc[0] == 192i32
+    // + (1*2 + 2*3) = 200 stored to lo/hi
+    image.vert_u8_acc2_store(u8_src.view_of(), 0, 16, w12, 1, false, acc.view_of(), mut lo_b, mut hi_b)
+    assert std.bytes.load_u16_le(lo_b.view_of(), 0).to_i16() == 200i16 && lo_b[32] == sent
+    // 1*2 + 2*3 + 3*5 + 4*7 = 51
+    image.vert_u8_acc4_store(u8_src.view_of(), 0, 16, 32, 48, w12, w34, 1, true, acc.view_of(), mut lo_b, mut hi_b)
+    assert std.bytes.load_u16_le(lo_b.view_of(), 0).to_i16() == 51i16
+    image.vert_u8_acc6_store(u8_src.view_of(), 0, 16, 32, 48, 64, 80, w12, w34, w56, 1, true, acc.view_of(), mut lo_b, mut hi_b)
+    assert std.bytes.load_u16_le(lo_b.view_of(), 0).to_i16() == 184i16
+
+    let pm_src = Vec.filled(6 * 32, 0u8)
+    for r in 0..6u64 {
+        for c in 0..16u64 {
+            std.bytes.store_u16_le_slice(mut pm_src, r * 32 + c * 2, ((r.to_i32() + 1) * 100).to_u16())
+        }
+    }
+    let acc2 = Vec.filled(32, -77i32)
+    let lo2 = Vec.filled(64, sent)
+    let hi2 = Vec.filled(64, sent)
+    image.vert_i16_acc6(pm_src.view_of(), 0, 32, 64, 96, 128, 161, w12, w34, w56, 1, true, mut acc2)
+    image.vert_i16_acc2(pm_src.view_of(), 0, 161, w12, 1, true, mut acc2)
+    image.vert_i16_acc6_store(pm_src.view_of(), 0, 32, 64, 96, 128, 161, w12, w34, w56, 1, true, acc2.view_of(), mut lo2, mut hi2)
+    image.vert_i16_acc4_store(pm_src.view_of(), 0, 32, 64, 161, w12, w34, 1, false, acc2.view_of(), mut lo2, mut hi2)
+    for i in 0..64u64 { assert lo2[i] == sent && hi2[i] == sent }
+    image.vert_i16_acc4_store(pm_src.view_of(), 0, 32, 64, 160, w12, w34, 1, false, acc2[0..15], mut lo2, mut hi2)
+    for i in 0..64u64 { assert lo2[i] == sent && hi2[i] == sent }
+    image.vert_i16_acc2_store(pm_src.view_of(), 0, 32, w12, 1, true, acc2.view_of(), mut lo2, mut hi2[0..31])
+    for i in 0..32u64 { assert acc2[i] == -77i32 }
+    for i in 0..64u64 { assert lo2[i] == sent && hi2[i] == sent }
+    image.vert_i16_acc6(pm_src.view_of(), 0, 32, 64, 96, 128, 160, w12, w34, w56, 1, true, mut acc2)
+    assert acc2[0] == 18400i32 && acc2[16] == -77i32
+    image.vert_i16_acc2(pm_src.view_of(), 0, 32, w12, 1, false, mut acc2)
+    assert acc2[0] == 19200i32
+    image.vert_i16_acc2_store(pm_src.view_of(), 0, 32, w12, 1, true, acc2.view_of(), mut lo2, mut hi2)
+    assert std.bytes.load_u16_le(lo2.view_of(), 0).to_i16() == 800i16
+    image.vert_i16_acc4_store(pm_src.view_of(), 0, 32, 64, 96, w12, w34, 1, true, acc2.view_of(), mut lo2, mut hi2)
+    assert std.bytes.load_u16_le(lo2.view_of(), 0).to_i16() == 5100i16
+    image.vert_i16_acc6_store(pm_src.view_of(), 0, 32, 64, 96, 128, 160, w12, w34, w56, 1, true, acc2.view_of(), mut lo2, mut hi2)
+    assert std.bytes.load_u16_le(lo2.view_of(), 0).to_i16() == 18400i16 && lo2[32] == sent
+}
+
+test "vfirst horizontal, emit_alpha_i32_row, and try_resize_split16_vfirst guards" {
+    let sent: u8 = 0x3cu8
+    let row_b: u64 = 64
+    let tlo = Vec.filled(4 * row_b, 0u8)
+    let thi = Vec.filled(4 * row_b, 0u8)
+    let wins = [image.Window { start: 0, offset: 0, count: 0 }]
+    let qw = Vec.filled(16, 0i16)
+    let qo = [0u32]
+    let out = Vec.filled(32, sent)
+    let di = Vec.filled(32, -5i32)
+    image.horiz_4rows_vfirst_opaque(tlo.view_of(), thi.view_of(), row_b, row_b, wins, qw.view_of(), qo, 0, mut out, 4)
+    image.horiz_4rows_vfirst_opaque(tlo.view_of(), thi.view_of(), row_b, row_b, wins, qw.view_of(), qo, 1, mut out[0..15], 4)
+    image.horiz_4rows_vfirst_opaque(tlo.view_of()[0..255], thi.view_of(), row_b, row_b, wins, qw.view_of(), qo, 1, mut out, 4)
+    image.horiz_4rows_vfirst_alpha(tlo.view_of(), thi.view_of(), row_b, row_b, wins, qw.view_of(), qo, 0, mut di, 4)
+    image.horiz_4rows_vfirst_alpha(tlo.view_of(), thi.view_of(), row_b, row_b, wins, qw.view_of(), qo, 1, mut di[0..15], 4)
+    image.horiz_1row_vfirst(tlo.view_of()[0..row_b], thi.view_of()[0..row_b], wins, qw.view_of(), qo, 0, .Opaque, mut out, mut di)
+    image.horiz_1row_vfirst(tlo.view_of()[0..row_b], thi.view_of()[0..row_b], wins, qw.view_of(), qo, 1, .Opaque, mut out[0..3], mut di)
+    image.horiz_1row_vfirst(tlo.view_of()[0..row_b], thi.view_of()[0..row_b], wins, qw.view_of(), qo, 1, .Alpha, mut out, mut di[0..3])
+    for i in 0..32u64 { assert out[i] == sent && di[i] == -5i32 }
+    // nq == 0 writes opaque black (0xff000000) / zero i32 and leaves sentinel bytes intact.
+    image.horiz_4rows_vfirst_opaque(tlo.view_of(), thi.view_of(), row_b, row_b, wins, qw.view_of(), qo, 1, mut out, 4)
+    assert out[0] == 0u8 && out[3] == 255u8 && out[15] == 255u8 && out[16] == sent
+    image.horiz_4rows_vfirst_alpha(tlo.view_of(), thi.view_of(), row_b, row_b, wins, qw.view_of(), qo, 1, mut di, 4)
+    assert di[0] == 0i32 && di[15] == 0i32 && di[16] == -5i32
+    let out1 = Vec.filled(8, sent)
+    image.horiz_1row_vfirst(tlo.view_of()[0..row_b], thi.view_of()[0..row_b], wins, qw.view_of(), qo, 1, .Opaque, mut out1, mut di)
+    assert out1[3] == 255u8 && out1[4] == sent
+
+    // emit_alpha_i32_row: guard short/zero, then positive control across 9 px (8-px SIMD + 1 tail).
+    let a_in = Vec.filled(36, 0i32)
+    for i in 0..9u64 {
+        a_in[i * 4] = 100 * 255
+        a_in[i * 4 + 1] = 50 * 255
+        a_in[i * 4 + 2] = 200 * 255
+        a_in[i * 4 + 3] = 255
+    }
+    let a_out = Vec.filled(40, sent)
+    image.emit_alpha_i32_row(a_in.view_of(), 0, mut a_out)
+    image.emit_alpha_i32_row(a_in.view_of()[0..35], 9, mut a_out)
+    image.emit_alpha_i32_row(a_in.view_of(), 9, mut a_out[0..35])
+    for i in 0..40u64 { assert a_out[i] == sent }
+    image.emit_alpha_i32_row(a_in.view_of(), 9, mut a_out)
+    assert a_out[0] == 100u8 && a_out[32] == 100u8 && a_out[35] == 255u8 && a_out[36] == sent
+
+    // try_resize_split16_vfirst direct-call guards.
+    let img = image.Image { w: 17, h: 13, pixels: l4_pattern(17, 13) }
+    let hk = image.kernel(17, 9, 9, 5, .Quads16)?
+    let vk = image.kernel(13, 5, 9, 5, .None)?
+    assert image.try_resize_split16_vfirst(img, 0, 5, 0, .Opaque, hk, vk) is .None
+    assert image.try_resize_split16_vfirst(img, 9, 0, 0, .Opaque, hk, vk) is .None
+    assert image.try_resize_split16_vfirst(img, 9, 5, 1, .Opaque, hk, vk) is .None
+    let hk_noq = image.kernel(17, 9, 9, 5, .None)?
+    assert image.try_resize_split16_vfirst(img, 9, 5, 180, .Opaque, hk_noq, vk) is .None
+    let hk_norm = image.Kernel {
+        windows: hk.windows.clone(), weights: [], weights_i16: hk.weights_i16.clone(),
+        quad_weights: hk.quad_weights.clone(), quad_offset: hk.quad_offset.clone(),
+        max_count: hk.max_count, max_norm: 60_001, i16_ok: true, has_quads: true,
+    }
+    assert image.try_resize_split16_vfirst(img, 9, 5, 180, .Opaque, hk_norm, vk) is .None
+    let hk_anorm = image.Kernel {
+        windows: hk.windows.clone(), weights: [], weights_i16: hk.weights_i16.clone(),
+        quad_weights: hk.quad_weights.clone(), quad_offset: hk.quad_offset.clone(),
+        max_count: hk.max_count, max_norm: 30_001, i16_ok: true, has_quads: true,
+    }
+    assert image.try_resize_split16_vfirst(img, 9, 5, 180, .Alpha, hk_anorm, vk) is .None
+    // Forged huge max_count on small image must return without OOMing.
+    let vk_huge = image.Kernel {
+        windows: vk.windows.clone(), weights: [], weights_i16: vk.weights_i16.clone(),
+        quad_weights: [], quad_offset: [], max_count: 0xffff_ffffu32, max_norm: vk.max_norm, i16_ok: true, has_quads: false,
+    }
+    assert image.try_resize_split16_vfirst(img, 9, 5, 180, .Opaque, hk, vk_huge) is .Some(_)
+    let vk_zero = image.Kernel {
+        windows: vk.windows.clone(), weights: [], weights_i16: vk.weights_i16.clone(),
+        quad_weights: [], quad_offset: [], max_count: 0, max_norm: 0, i16_ok: true, has_quads: false,
+    }
+    assert image.try_resize_split16_vfirst(img, 9, 5, 180, .Opaque, hk, vk_zero) is .None
+    // sw > WORK_BUDGET / 64 returns .None.
+    let img_wide = image.Image { w: 262_145, h: 1, pixels: Vec.filled(262_145u64 * 4, 255u8) }
+    let hk1 = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: Vec.filled(16, 0i16), quad_offset: [0u32],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: true,
+    }
+    let vk1 = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: [], quad_offset: [],
+        max_count: 1, max_norm: 16384, i16_ok: true, has_quads: false,
+    }
+    assert image.try_resize_split16_vfirst(img_wide, 1, 1, 4, .Opaque, hk1, vk1) is .None
+    // SpeculativeOpaque rejects a single translucent pixel in the last row.
+    let tpx = img.pixels.clone()
+    tpx[(17u64 * 12 + 16) * 4 + 3] = 254u8
+    let timg = image.Image { w: 17, h: 13, pixels: move tpx }
+    assert image.try_resize_split16_vfirst(timg, 9, 5, 180, .SpeculativeOpaque, hk, vk) is .None
+    // Exact parity vs resize_test_i64 on Opaque, SpeculativeOpaque, and Alpha (odd sw + oh=5).
+    let ref_o = resize_test_i64(img, 9, 5)?
+    match image.try_resize_split16_vfirst(img, 9, 5, 180, .SpeculativeOpaque, hk, vk) {
+        .Some(got) => { assert got.pixels == ref_o.pixels },
+        .None => assert false,
+    }
+    let ref_a = resize_test_i64(timg, 9, 5)?
+    match image.try_resize_split16_vfirst(timg, 9, 5, 180, .Alpha, hk, vk) {
+        .Some(got) => { assert got.pixels == ref_a.pixels },
+        .None => assert false,
+    }
+}
+
+test "split16 batch8, acc4_il, store_split16_pair_fast, and kernel non-dyadic P<=32" {
+    let sent: u8 = 0x69u8
+    let s01 = std.simd.i32x8.from_array([10, 20, 30, 40, 50, 60, 70, 80])
+    let c_short = Vec.filled(39, sent)
+    let c_ok = Vec.filled(128, sent)
+    image.store_split16_pair_fast(s01, mut c_short, 0, 8)
+    image.store_split16_pair_fast(s01, mut c_ok, 89, 0)
+    image.store_split16_pair_fast(s01, mut c_ok, 0, 0xffff_ffff_ffff_ffffu64)
+    for i in 0..39u64 { assert c_short[i] == sent }
+    for i in 0..128u64 { assert c_ok[i] == sent }
+    image.store_split16_pair_fast(s01, mut c_ok, 0, 64)
+    assert std.bytes.load_u16_le(c_ok.view_of(), 0) == 10u16
+    assert std.bytes.load_u16_le(c_ok.view_of(), 64) == 50u16
+    assert c_ok[120] == sent
+
+    // horiz_8rows_split16_opaque and _alpha guards + positive controls.
+    let src8 = Vec.filled(8 * 32, 0u8)
+    for r in 0..8u64 { src8[r * 32] = (10 + r * 5).to_u8(); src8[r * 32 + 3] = 255u8 }
+    let w_one = [image.Window { start: 0, offset: 0, count: 1 }]
+    let w_bad_lo = [image.Window { start: 0, offset: 0, count: 1 }]
+    let wts = [16384i16]
+    let qw = Vec.filled(16, 0i16)
+    let qo = [0u32]
+    let cache = Vec.filled(8 * 64 + 16, sent)
+    let offs: [u64; 8] = [0, 64, 128, 192, 256, 320, 384, 448]
+    image.horiz_8rows_split16_opaque(src8.view_of(), 0, 32, 32, 0, w_one, wts, qw.view_of(), qo, 0, mut cache, offs)
+    image.horiz_8rows_split16_opaque(src8.view_of(), 0, 32, 32, 1, w_bad_lo, wts, qw.view_of(), qo, 1, mut cache, offs)
+    image.horiz_8rows_split16_opaque(src8.view_of(), 0, 32, 32, 0, w_one, wts, qw.view_of(), qo, 1, mut cache[0..511], offs)
+    image.horiz_8rows_split16_opaque(src8.view_of(), 1, 32, 32, 0, w_one, wts, qw.view_of(), qo, 1, mut cache, offs)
+    let pm8 = Vec.filled(8 * 64, 0u8)
+    image.horiz_8rows_split16_alpha(pm8.view_of(), 64, 64, 0, w_one, qw.view_of(), qo, 0, mut cache, offs)
+    image.horiz_8rows_split16_alpha(pm8.view_of(), 64, 64, 1, w_bad_lo, qw.view_of(), qo, 1, mut cache, offs)
+    image.horiz_8rows_split16_alpha(pm8.view_of()[0..511], 64, 64, 0, w_one, qw.view_of(), qo, 1, mut cache, offs)
+    for i in 0..cache.len() { assert cache[i] == sent }
+    let w_zero = [image.Window { start: 0, offset: 0, count: 0 }]
+    image.horiz_8rows_split16_alpha(pm8.view_of(), 64, 64, 0, w_zero, qw.view_of(), qo, 1, mut cache, offs)
+    assert cache[0] == 0u8 && cache[448] == 0u8 && cache[512] == sent
+
+    // vert_split16_acc4_il guards + positive control.
+    let c4 = Vec.filled(4 * 64, 0u8)
+    for r in 0..4u64 {
+        std.bytes.store_u16_le_slice(mut c4, r * 64, (r + 1).to_u16())
+        std.bytes.store_u16_le_slice(mut c4, r * 64 + 32, ((r + 1) * 10).to_u16())
+    }
+    let w01 = std.simd.i16x16.from_array([1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2])
+    let w23 = std.simd.i16x16.from_array([3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4])
+    let al = Vec.filled(32, -11i32)
+    let ah = Vec.filled(32, -22i32)
+    image.vert_split16_acc4_il(c4.view_of(), 0, 64, 128, 192, w01, w23, 0, true, mut al, mut ah)
+    image.vert_split16_acc4_il(c4.view_of(), 0, 64, 128, 193, w01, w23, 1, true, mut al, mut ah)
+    image.vert_split16_acc4_il(c4.view_of(), 0, 64, 128, 192, w01, w23, 1, true, mut al[0..15], mut ah)
+    for i in 0..32u64 { assert al[i] == -11i32 && ah[i] == -22i32 }
+    // 1*1 + 2*2 + 3*3 + 4*4 = 30; hi = 300
+    image.vert_split16_acc4_il(c4.view_of(), 0, 64, 128, 192, w01, w23, 1, true, mut al, mut ah)
+    assert al[0] == 30i32 && ah[0] == 300i32 && al[16] == -11i32
+    image.vert_split16_acc4_il(c4.view_of(), 0, 64, 128, 192, w01, w23, 1, false, mut al, mut ah)
+    assert al[0] == 60i32 && ah[0] == 600i32
+
+    // stage_row_alpha_lin guard + positive control.
+    let pm_s = Vec.filled(96, sent)
+    image.stage_row_alpha_lin(src8.view_of(), 1, mut pm_s[0..31])
+    image.stage_row_alpha_lin(src8.view_of()[0..3], 1, mut pm_s)
+    for i in 0..96u64 { assert pm_s[i] == sent }
+    image.stage_row_alpha_lin(src8.view_of(), 1, mut pm_s)
+    assert std.bytes.load_u16_le(pm_s.view_of(), 0).to_i16().to_i32() == 10 * 255 - 32768
+
+    // kernel() non-dyadic P = dst / gcd(src, dst) <= 32 deduplicates interior phases & quads.
+    // All assertions stay inside this test block (no new top-level items) and verify against an
+    // independent naive f64 Lanczos-3 oracle without calling image.kernel() or image.lanczos().
+    // Tuple: (src, dst, exp_p, mid, phase_span, exp_sum_c, exp_sum_q, exp_w_len, exp_q_len).
+    let dedup_cases = [
+        (300u32, 180u32, 3u32, 114u64, 3u64, 1844u64, 8576u64, 127u64, 608u64),
+        (320u32, 200u32, 5u32, 127u64, 5u64, 1906u64, 9536u64, 244u64, 1232u64),
+        (300u32, 210u32, 7u32, 129u64, 7u64, 1786u64, 8576u64, 228u64, 1120u64),
+        (100u32, 60u32, 3u32, 37u64, 3u64, 604u64, 2816u64, 107u64, 512u64),
+        (96u32, 40u32, 5u32, 15u64, 1u64, 554u64, 2464u64, 267u64, 1184u64),
+        (384u32, 198u32, 33u32, 0u64, 0u64, 2286u64, 9472u64, 2286u64, 9472u64),
+    ]
+    for ci in 0..6u64 {
+        let tc = dedup_cases[ci]
+        let src_n = tc.0
+        let dst_n = tc.1
+        let exp_p = tc.2
+        let mid = tc.3
+        let phase_span = tc.4
+        let ga = src_n
+        let gb = dst_n
+        while gb != 0 { let t = ga % gb; ga = gb; gb = t }
+        assert dst_n / ga == exp_p
+        let k = image.kernel(src_n, dst_n, dst_n, 1, .Quads16)?
+        assert k.has_quads && k.windows.len() == dst_n.to_u64()
+        assert k.weights.len() == k.weights_i16.len()
+        assert k.quad_offset.len() == dst_n.to_u64()
+        // Independent naive f64 Lanczos-3 reference for every border and interior row.
+        let scale = src_n.to_f64() / dst_n.to_f64()
+        let stretch = std.f64.max(1.0, scale)
+        let support = stretch * 3.0
+        let ref_first: Vec<u32> = Vec.with_capacity(dst_n.to_u64())
+        let ref_off: Vec<u64> = Vec.with_capacity(dst_n.to_u64())
+        let ref_cnt: Vec<u64> = Vec.with_capacity(dst_n.to_u64())
+        let ref_delta: Vec<f64> = Vec.with_capacity(dst_n.to_u64())
+        let ref_w: Vec<i16> = []
+        let c_has = [false; 32]
+        let c_cnt = [0u32; 32]
+        let c_delta = [0.0f64; 32]
+        let sum_counts: u64 = 0
+        let sum_quads: u64 = 0
+        let exp_saved_taps: u64 = 0
+        let exp_saved_quads: u64 = 0
+        let p_u64 = exp_p.to_u64()
+        for out in 0..dst_n {
+            let raw_c = (out.to_f64() + 0.5) * scale - 0.5
+            let center = std.f64.max(0.0, std.f64.min(raw_c, (src_n - 1).to_f64()))
+            let first = std.f64.max(0.0, center - support).ceil().to_u32()
+            let last = std.f64.min((src_n - 1).to_f64(), center + support).floor().to_u32()
+            let delta = first.to_f64() - center
+            let raw: Vec<f64> = []
+            let total: f64 = 0.0
+            for si in first..last + 1 {
+                let xv = (si.to_f64() - center) / stretch
+                let ax = if xv < 0.0 { -xv } else { xv }
+                let tap = if ax < 0.00000001 {
+                    1.0
+                } else if ax >= 3.0 {
+                    0.0
+                } else {
+                    let pix = std.f64.PI * ax
+                    (std.f64.sin(pix) / pix) * (std.f64.sin(pix / 3.0) / (pix / 3.0))
+                }
+                total += tap
+                raw.push(tap)
+            }
+            let r_start = ref_w.len()
+            let rn = raw.len()
+            let rsum: i32 = 0
+            let resid: f64 = 0.0
+            for ri in 0..rn {
+                let ideal = raw[ri] / total * 16384.0 + resid
+                let q = if ri + 1 == rn { 16384 - rsum } else { ideal.round().to_i32() }
+                ref_w.push(q.to_i16())
+                rsum += q
+                resid = ideal - q.to_f64()
+            }
+            ref_first.push(first)
+            ref_off.push(r_start)
+            ref_cnt.push(rn)
+            ref_delta.push(delta)
+            let win = k.windows[out.to_u64()]
+            let cnt = win.count.to_u64()
+            let off = win.offset.to_u64()
+            assert win.start == first && cnt == rn && off + cnt <= k.weights_i16.len()
+            for t in 0..cnt {
+                assert k.weights_i16[off + t] == ref_w[r_start + t]
+                assert k.weights[off + t] == ref_w[r_start + t].to_f64()
+            }
+            let nq = (cnt + 3) / 4
+            let qn = nq * 16
+            let qo = k.quad_offset[out.to_u64()].to_u64()
+            assert qo + qn <= k.quad_weights.len()
+            for qi in 0..nq {
+                let b = qi * 4
+                let w0 = if b < cnt { ref_w[r_start + b] } else { 0i16 }
+                let w1 = if b + 1 < cnt { ref_w[r_start + b + 1] } else { 0i16 }
+                let w2 = if b + 2 < cnt { ref_w[r_start + b + 2] } else { 0i16 }
+                let w3 = if b + 3 < cnt { ref_w[r_start + b + 3] } else { 0i16 }
+                let qb = qo + qi * 16
+                for lane in 0..4u64 {
+                    assert k.quad_weights[qb + lane * 2] == w0 && k.quad_weights[qb + lane * 2 + 1] == w1
+                    assert k.quad_weights[qb + 8 + lane * 2] == w2 && k.quad_weights[qb + 8 + lane * 2 + 1] == w3
+                }
+            }
+            if exp_p > 32 {
+                assert off == sum_counts && qo == sum_quads
+            } else if win.start > 0 && win.start + win.count < src_n {
+                let slot = out.to_u64() % p_u64
+                if c_has[slot] && win.count == c_cnt[slot] && delta == c_delta[slot] {
+                    exp_saved_taps += cnt
+                    exp_saved_quads += qn
+                } else {
+                    c_has[slot] = true
+                    c_cnt[slot] = win.count
+                    c_delta[slot] = delta
+                }
+            }
+            sum_counts += cnt
+            sum_quads += qn
+        }
+        assert sum_counts == tc.5 && sum_quads == tc.6
+        assert k.weights_i16.len() == tc.7 && k.quad_weights.len() == tc.8
+        if exp_p <= 32 {
+            assert exp_saved_taps > 0 && exp_saved_quads > 0
+            assert k.weights_i16.len() < sum_counts && k.weights_i16.len() < sum_counts / 2
+            assert k.weights_i16.len() == sum_counts - exp_saved_taps
+            assert k.quad_weights.len() < sum_quads && k.quad_weights.len() < sum_quads / 2
+            assert k.quad_weights.len() == sum_quads - exp_saved_quads
+            for ph in 0..phase_span {
+                let i0 = mid + ph
+                let i1 = i0 + p_u64
+                let i2 = i0 + 2 * p_u64
+                let w0 = k.windows[i0]
+                let w1 = k.windows[i1]
+                let w2 = k.windows[i2]
+                assert w0.start > 0 && w0.start + w0.count < src_n
+                assert w1.start > 0 && w1.start + w1.count < src_n
+                assert w2.start > 0 && w2.start + w2.count < src_n
+                assert w0.count == w1.count && w0.count == w2.count
+                assert w0.offset == w1.offset && w0.offset == w2.offset
+                assert k.quad_offset[i0] == k.quad_offset[i1] && k.quad_offset[i0] == k.quad_offset[i2]
+                assert ref_delta[i0] == ref_delta[i1] && ref_delta[i0] == ref_delta[i2]
+                assert ref_cnt[i0] == ref_cnt[i1] && ref_cnt[i0] == ref_cnt[i2]
+                for t in 0..ref_cnt[i0] {
+                    assert ref_w[ref_off[i0] + t] == ref_w[ref_off[i1] + t]
+                    assert ref_w[ref_off[i0] + t] == ref_w[ref_off[i2] + t]
+                }
+            }
+            let check_n = if phase_span >= 2 { phase_span } else { 2u64 }
+            for a in 0..check_n {
+                for b in a + 1..check_n {
+                    let wa = k.windows[mid + a]
+                    let wb = k.windows[mid + b]
+                    assert wa.offset != wb.offset && k.quad_offset[mid + a] != k.quad_offset[mid + b]
+                    let differs = wa.count != wb.count
+                    if !differs {
+                        for t in 0..wa.count.to_u64() {
+                            if k.weights_i16[wa.offset.to_u64() + t] != k.weights_i16[wb.offset.to_u64() + t] {
+                                differs = true
+                                break
+                            }
+                        }
+                    }
+                    assert differs
+                }
+            }
+        } else {
+            assert k.weights_i16.len() == sum_counts && k.quad_weights.len() == sum_quads
+        }
+        let kn = image.kernel(src_n, dst_n, dst_n, 1, .None)?
+        assert !kn.has_quads && kn.weights_i16.len() == k.weights_i16.len()
+        for out in 0..dst_n.to_u64() {
+            assert kn.windows[out].start == ref_first[out] && kn.windows[out].count.to_u64() == ref_cnt[out]
+            let noff = kn.windows[out].offset.to_u64()
+            for t in 0..ref_cnt[out] {
+                assert kn.weights_i16[noff + t] == ref_w[ref_off[out] + t]
+                assert kn.weights[noff + t] == ref_w[ref_off[out] + t].to_f64()
+            }
+        }
+    }
+    // Verify .None kernels used by resize_test_i64 below against independent Lanczos-3 math.
+    for axis in [(120u32, 32u32), (40u32, 16u32), (100u32, 40u32), (60u32, 24u32), (96u32, 40u32), (48u32, 20u32)] {
+        let kn = image.kernel(axis.0, axis.1, axis.1, 1, .None)?
+        let scale = axis.0.to_f64() / axis.1.to_f64()
+        let stretch = std.f64.max(1.0, scale)
+        let support = stretch * 3.0
+        for out in 0..axis.1 {
+            let center = std.f64.max(0.0, std.f64.min((out.to_f64() + 0.5) * scale - 0.5, (axis.0 - 1).to_f64()))
+            let first = std.f64.max(0.0, center - support).ceil().to_u32()
+            let last = std.f64.min((axis.0 - 1).to_f64(), center + support).floor().to_u32()
+            let raw: Vec<f64> = []
+            let total: f64 = 0.0
+            for si in first..last + 1 {
+                let xv = (si.to_f64() - center) / stretch
+                let ax = if xv < 0.0 { -xv } else { xv }
+                let tap = if ax < 0.00000001 { 1.0 } else if ax >= 3.0 { 0.0 } else {
+                    let pix = std.f64.PI * ax
+                    (std.f64.sin(pix) / pix) * (std.f64.sin(pix / 3.0) / (pix / 3.0))
+                }
+                total += tap
+                raw.push(tap)
+            }
+            let win = kn.windows[out.to_u64()]
+            let rn = raw.len()
+            assert win.start == first && win.count.to_u64() == rn
+            let rsum: i32 = 0
+            let resid: f64 = 0.0
+            for ri in 0..rn {
+                let ideal = raw[ri] / total * 16384.0 + resid
+                let q = if ri + 1 == rn { 16384 - rsum } else { ideal.round().to_i32() }
+                assert kn.weights_i16[win.offset.to_u64() + ri] == q.to_i16()
+                assert kn.weights[win.offset.to_u64() + ri] == q.to_f64()
+                rsum += q
+                resid = ideal - q.to_f64()
+            }
+        }
+    }
+    // Verify batch=8 resize and non-dyadic ratios against exact reference.
+    for dims in [(120u32, 40u32, 32u32, 16u32), (100u32, 60u32, 40u32, 24u32), (96u32, 48u32, 40u32, 20u32)] {
+        let s = image.Image { w: dims.0, h: dims.1, pixels: l4_pattern(dims.0, dims.1) }
+        let fast = image.resize(s, dims.2, dims.3)?
+        let ref_img = resize_test_i64(s, dims.2, dims.3)?
+        assert fast.pixels == ref_img.pixels
+    }
+    // End-to-end non-dyadic resize parity against independent 2D oracle (zero calls to kernel()).
+    for dims in [(15u32, 10u32, 9u32, 6u32), (16u32, 10u32, 10u32, 6u32), (30u32, 32u32, 18u32, 20u32)] {
+        let sw = dims.0; let sh = dims.1; let dw = dims.2; let dh = dims.3
+        let xf: Vec<u32> = []; let xo: Vec<u64> = []; let xc: Vec<u64> = []; let xw: Vec<i64> = []
+        let yf: Vec<u32> = []; let yo: Vec<u64> = []; let yc: Vec<u64> = []; let yw: Vec<i64> = []
+        let xs = sw.to_f64() / dw.to_f64(); let xst = std.f64.max(1.0, xs); let xsp = xst * 3.0
+        for out in 0..dw {
+            let c = std.f64.max(0.0, std.f64.min((out.to_f64() + 0.5) * xs - 0.5, (sw - 1).to_f64()))
+            let f = std.f64.max(0.0, c - xsp).ceil().to_u32()
+            let l = std.f64.min((sw - 1).to_f64(), c + xsp).floor().to_u32()
+            let raw: Vec<f64> = []; let tot: f64 = 0.0
+            for si in f..l + 1 {
+                let ax = if si.to_f64() < c { (c - si.to_f64()) / xst } else { (si.to_f64() - c) / xst }
+                let tap = if ax < 0.00000001 { 1.0 } else if ax >= 3.0 { 0.0 } else {
+                    let pix = std.f64.PI * ax
+                    (std.f64.sin(pix) / pix) * (std.f64.sin(pix / 3.0) / (pix / 3.0))
+                }
+                tot += tap; raw.push(tap)
+            }
+            xf.push(f); xo.push(xw.len()); xc.push(raw.len())
+            let rs: i32 = 0; let rd: f64 = 0.0
+            for ri in 0..raw.len() {
+                let id = raw[ri] / tot * 16384.0 + rd
+                let q = if ri + 1 == raw.len() { 16384 - rs } else { id.round().to_i32() }
+                xw.push(q.to_i64()); rs += q; rd = id - q.to_f64()
+            }
+        }
+        let ys = sh.to_f64() / dh.to_f64(); let yst = std.f64.max(1.0, ys); let ysp = yst * 3.0
+        for out in 0..dh {
+            let c = std.f64.max(0.0, std.f64.min((out.to_f64() + 0.5) * ys - 0.5, (sh - 1).to_f64()))
+            let f = std.f64.max(0.0, c - ysp).ceil().to_u32()
+            let l = std.f64.min((sh - 1).to_f64(), c + ysp).floor().to_u32()
+            let raw: Vec<f64> = []; let tot: f64 = 0.0
+            for si in f..l + 1 {
+                let ax = if si.to_f64() < c { (c - si.to_f64()) / yst } else { (si.to_f64() - c) / yst }
+                let tap = if ax < 0.00000001 { 1.0 } else if ax >= 3.0 { 0.0 } else {
+                    let pix = std.f64.PI * ax
+                    (std.f64.sin(pix) / pix) * (std.f64.sin(pix / 3.0) / (pix / 3.0))
+                }
+                tot += tap; raw.push(tap)
+            }
+            yf.push(f); yo.push(yw.len()); yc.push(raw.len())
+            let rs: i32 = 0; let rd: f64 = 0.0
+            for ri in 0..raw.len() {
+                let id = raw[ri] / tot * 16384.0 + rd
+                let q = if ri + 1 == raw.len() { 16384 - rs } else { id.round().to_i32() }
+                yw.push(q.to_i64()); rs += q; rd = id - q.to_f64()
+            }
+        }
+        for mode in 0..2u64 {
+            let px = l4_pattern(sw, sh)
+            if mode == 1 {
+                for i in 0..sw.to_u64() * sh.to_u64() {
+                    if i % 5 == 0 { px[i * 4 + 3] = 128u8 } else if i % 11 == 0 { px[i * 4 + 3] = 0u8 }
+                }
+            }
+            let src_img = image.Image { w: sw, h: sh, pixels: move px }
+            let got = image.resize(src_img, dw, dh)?
+            let expected: Vec<u8> = Vec.with_capacity_u8(dw.to_u64() * dh.to_u64() * 4)
+            for y in 0..dh.to_u64() {
+                for x in 0..dw.to_u64() {
+                    let sums = [0i64; 4]
+                    for ty in 0..yc[y] {
+                        let wy = yw[yo[y] + ty]
+                        for tx in 0..xc[x] {
+                            let wt = xw[xo[x] + tx] * wy
+                            let at = ((yf[y].to_u64() + ty) * sw.to_u64() + (xf[x].to_u64() + tx)) * 4
+                            let a = src_img.pixels[at + 3].to_i64()
+                            for c in 0..3u64 { sums[c] += src_img.pixels[at + c].to_i64() * a * wt }
+                            sums[3] += a * wt
+                        }
+                    }
+                    let ad = if sums[3] < 0 { -((-sums[3] + 134217728) / 268435456) } else { (sums[3] + 134217728) / 268435456 }
+                    let alpha = if ad < 0 { 0u8 } else if ad > 255 { 255u8 } else { ad.to_u8() }
+                    for c in 0..3u64 {
+                        let pm = if sums[c] < 0 { -((-sums[c] + 134217728) / 268435456) } else { (sums[c] + 134217728) / 268435456 }
+                        if alpha == 0 {
+                            expected.push(0u8)
+                        } else {
+                            let a64 = alpha.to_i64()
+                            let cv = if pm < 0 { -((-pm + a64 / 2) / a64) } else { (pm + a64 / 2) / a64 }
+                            expected.push(if cv < 0 { 0u8 } else if cv > 255 { 255u8 } else { cv.to_u8() })
+                        }
+                    }
+                    expected.push(alpha)
+                }
+            }
+            assert got.pixels == expected
+        }
+    }
+}
+
+test "vert_vfirst_scalar_tail guards, positive controls, and forged max_norm wrap" {
+    let sent: u8 = 0x5au8
+    let src_op = Vec.filled(64, 0u8)
+    for r in 0..2u64 {
+        let base = r * 20 + 16
+        src_op[base] = (10 + r * 30).to_u8()
+        src_op[base + 1] = 20u8
+        src_op[base + 2] = 30u8
+        src_op[base + 3] = 255u8
+    }
+    let at_op: [u64; 2] = [0u64, 20u64]
+    let w_op: [i16; 2] = [1000i16, 2000i16]
+    let dlo = Vec.filled(64, sent)
+    let dhi = Vec.filled(64, sent)
+    // Negative guard checks: vec_sw >= sw, sw overflow, short nz_at/nz_w/dst/src, bad nz_at.
+    image.vert_vfirst_scalar_tail(src_op.view_of(), at_op, w_op, 2, 5, 5, true, mut dlo, mut dhi)
+    image.vert_vfirst_scalar_tail(src_op.view_of(), at_op, w_op, 2, 6, 5, true, mut dlo, mut dhi)
+    image.vert_vfirst_scalar_tail(src_op.view_of(), at_op, w_op, 0, 0, 0x2000_0000_0000_0000u64, true, mut dlo, mut dhi)
+    image.vert_vfirst_scalar_tail(src_op.view_of(), at_op[0..1], w_op, 2, 4, 5, true, mut dlo, mut dhi)
+    image.vert_vfirst_scalar_tail(src_op.view_of(), at_op, w_op[0..1], 2, 4, 5, true, mut dlo, mut dhi)
+    image.vert_vfirst_scalar_tail(src_op.view_of(), at_op, w_op, 2, 4, 5, true, mut dlo[0..39], mut dhi)
+    image.vert_vfirst_scalar_tail(src_op.view_of(), at_op, w_op, 2, 4, 5, true, mut dlo, mut dhi[0..39])
+    image.vert_vfirst_scalar_tail(src_op.view_of()[0..19], at_op, w_op, 1, 4, 5, true, mut dlo, mut dhi)
+    let at_oob: [u64; 2] = [0u64, 45u64]
+    image.vert_vfirst_scalar_tail(src_op.view_of(), at_oob, w_op, 2, 4, 5, true, mut dlo, mut dhi)
+    image.vert_vfirst_scalar_tail(src_op.view_of()[0..7], at_op, w_op, 1, 0, 1, false, mut dlo, mut dhi)
+    let at_aoob: [u64; 1] = [57u64]
+    image.vert_vfirst_scalar_tail(src_op.view_of(), at_aoob, w_op, 1, 0, 1, false, mut dlo, mut dhi)
+    for i in 0..64u64 { assert dlo[i] == sent && dhi[i] == sent }
+
+    // Opaque positive control: pixel 4 = 1000*(10,20,30,255) + 2000*(40,20,30,255) = (90000,60000,90000,765000).
+    image.vert_vfirst_scalar_tail(src_op.view_of(), at_op, w_op, 2, 4, 5, true, mut dlo, mut dhi)
+    for i in 0..32u64 { assert dlo[i] == sent && dhi[i] == sent }
+    let exp_op: [i32; 4] = [90_000, 60_000, 90_000, 765_000]
+    for c in 0..4u64 {
+        assert std.bytes.load_u16_le(dlo.view_of(), 32 + c * 4) == exp_op[c].to_u16()
+        assert std.bytes.load_u16_le(dhi.view_of(), 32 + c * 4) == ((exp_op[c] + 32768) >> 16).to_u16()
+        assert dlo[32 + c * 4 + 2] == sent && dlo[32 + c * 4 + 3] == sent
+    }
+    assert dlo[48] == sent && dhi[48] == sent
+
+    // Alpha positive control + nz == 0 + exact split-16 rounding wrap (s0 = 2_147_450_880).
+    let src_a = Vec.filled(24, 0u8)
+    for r in 0..3u64 {
+        std.bytes.store_u16_le_slice(mut src_a, r * 8, 0x8000u16)
+        std.bytes.store_u16_le_slice(mut src_a, r * 8 + 2, 100u16)
+        std.bytes.store_u16_le_slice(mut src_a, r * 8 + 4, 0u16)
+        std.bytes.store_u16_le_slice(mut src_a, r * 8 + 6, 128u16)
+    }
+    let at3: [u64; 3] = [0u64, 8u64, 16u64]
+    let w_rnd: [i16; 3] = [-32767i16, -32767i16, -1i16]
+    let alo = Vec.filled(16, sent)
+    let ahi = Vec.filled(16, sent)
+    image.vert_vfirst_scalar_tail(src_a.view_of(), at3, w_rnd, 3, 0, 1, false, mut alo, mut ahi)
+    // (-32768)*(-32767 - 32767 - 1) = 2_147_450_880 = 0x7fff8000; + 32768 wraps to 0x80000000 (>>16 = 0x8000).
+    assert std.bytes.load_u16_le(alo.view_of(), 0) == 0x8000u16
+    assert std.bytes.load_u16_le(ahi.view_of(), 0) == 0x8000u16
+    // Channel 3: 128 * (-65535) = -8_388_480
+    let sa_exp: i32 = 128 * (-32767) + 128 * (-32767) + 128 * (-1)
+    assert std.bytes.load_u16_le(alo.view_of(), 12) == sa_exp.to_u16()
+    assert std.bytes.load_u16_le(ahi.view_of(), 12) == ((sa_exp + 32768) >> 16).to_u16()
+    assert alo[2] == sent && ahi[2] == sent && alo[14] == sent && ahi[14] == sent
+    let empty_at: [u64; 0] = []
+    let empty_w: [i16; 0] = []
+    let empty_src: [u8; 0] = []
+    image.vert_vfirst_scalar_tail(empty_src, empty_at, empty_w, 0, 0, 1, false, mut alo, mut ahi)
+    for c in 0..4u64 { assert alo[c * 4] == 0u8 && alo[c * 4 + 1] == 0u8 && ahi[c * 4] == 0u8 && ahi[c * 4 + 1] == 0u8 }
+    assert alo[2] == sent && ahi[2] == sent
+
+    // Forged max_norm direct-call tests covering both try_resize_split16_vfirst and try_resize_split16.
+    let qw1: Vec<i16> = Vec.with_capacity(16)
+    image.push_quad16(mut qw1, 16384i16, 0i16, 0i16, 0i16)
+    let hk1 = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 1 }],
+        weights: [], weights_i16: [16384i16], quad_weights: move qw1, quad_offset: [0u32],
+        max_count: 1, max_norm: 0, i16_ok: true, has_quads: true,
+    }
+    // 1. Alpha 2-tap: (-32768)*(-32768)*2 = 2_147_483_648 > i32::MAX.
+    let img_a2 = image.Image { w: 1, h: 2, pixels: Vec.filled(8, 0u8) }
+    let vk_a2 = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 2 }],
+        weights: [], weights_i16: [-32768i16, -32768i16], quad_weights: [], quad_offset: [],
+        max_count: 2, max_norm: 0, i16_ok: true, has_quads: false,
+    }
+    match (image.try_resize_split16_vfirst(img_a2, 1, 1, 4, .Alpha, hk1, vk_a2),
+           image.try_resize_split16(img_a2, 1, 1, 4, .Alpha, hk1, vk_a2)?) {
+        (.Some(a), .Some(b)) => { assert a.pixels.len() == 4 && a.pixels == b.pixels },
+        _ => assert false,
+    }
+    // 2. Alpha 3-tap: (-32768)*32767*3 = -3_221_127_168 < i32::MIN.
+    let img_a3 = image.Image { w: 1, h: 3, pixels: Vec.filled(12, 0u8) }
+    let vk_a3 = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 3 }],
+        weights: [], weights_i16: [32767i16, 32767i16, 32767i16], quad_weights: [], quad_offset: [],
+        max_count: 3, max_norm: 0, i16_ok: true, has_quads: false,
+    }
+    match (image.try_resize_split16_vfirst(img_a3, 1, 1, 4, .Alpha, hk1, vk_a3),
+           image.try_resize_split16(img_a3, 1, 1, 4, .Alpha, hk1, vk_a3)?) {
+        (.Some(a), .Some(b)) => { assert a.pixels.len() == 4 && a.pixels == b.pixels },
+        _ => assert false,
+    }
+    // 3. Opaque 258-tap: 255*32767*258 = 2_155_740_930 > i32::MAX.
+    let img_o258 = image.Image { w: 1, h: 258, pixels: Vec.filled(1032, 255u8) }
+    let vk_o258 = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 258 }],
+        weights: [], weights_i16: Vec.filled(258, 32767i16), quad_weights: [], quad_offset: [],
+        max_count: 258, max_norm: 0, i16_ok: true, has_quads: false,
+    }
+    match (image.try_resize_split16_vfirst(img_o258, 1, 1, 4, .Opaque, hk1, vk_o258),
+           image.try_resize_split16(img_o258, 1, 1, 4, .Opaque, hk1, vk_o258)?) {
+        (.Some(a), .Some(b)) => { assert a.pixels.len() == 4 && a.pixels == b.pixels && a.pixels[3] == 255u8 },
+        _ => assert false,
+    }
+    // 4. Split-16 rounding boundary: s0 = 2_147_450_880, s0 + 32768 wraps instead of trapping.
+    let vk_rnd = image.Kernel {
+        windows: [image.Window { start: 0, offset: 0, count: 3 }],
+        weights: [], weights_i16: [-32767i16, -32767i16, -1i16], quad_weights: [], quad_offset: [],
+        max_count: 3, max_norm: 0, i16_ok: true, has_quads: false,
+    }
+    match (image.try_resize_split16_vfirst(img_a3, 1, 1, 4, .Alpha, hk1, vk_rnd),
+           image.try_resize_split16(img_a3, 1, 1, 4, .Alpha, hk1, vk_rnd)?) {
+        (.Some(a), .Some(b)) => { assert a.pixels.len() == 4 && a.pixels == b.pixels },
+        _ => assert false,
+    }
+}
+
+test "direct positive controls for batch8, vfirst horiz count>=2, vadd4_w, and vsar4_w" {
+    let sent: u8 = 0x6bu8
+    // 1. horiz_8rows_split16_opaque: x=0 (count=2, nq=1) and x=1 (count=5, nq=2).
+    let src8 = Vec.filled(8 * 32, 0u8)
+    for r in 0..8u64 {
+        let rb = r * 32
+        src8[rb] = (10 + r * 5).to_u8(); src8[rb + 1] = 20u8; src8[rb + 2] = 30u8; src8[rb + 3] = 255u8
+        src8[rb + 4] = 4u8; src8[rb + 5] = 5u8; src8[rb + 6] = 6u8; src8[rb + 7] = 255u8
+        src8[rb + 16] = 2u8; src8[rb + 17] = 4u8; src8[rb + 18] = 6u8; src8[rb + 19] = 255u8
+    }
+    let qw_op: Vec<i16> = Vec.with_capacity(48)
+    image.push_quad16(mut qw_op, 1000i16, 2000i16, 0i16, 0i16)
+    image.push_quad16(mut qw_op, 1000i16, 2000i16, 0i16, 0i16)
+    image.push_quad16(mut qw_op, 500i16, 0i16, 0i16, 0i16)
+    let w_op = [
+        image.Window { start: 0, offset: 0, count: 2 },
+        image.Window { start: 0, offset: 0, count: 5 },
+    ]
+    let wts_op: [i16; 5] = [1000i16, 2000i16, 0i16, 0i16, 500i16]
+    let qo_op: [u32; 2] = [0u32, 16u32]
+    let offs: [u64; 8] = [0, 64, 128, 192, 256, 320, 384, 448]
+    let cache = Vec.filled(8 * 64 + 16, sent)
+    image.horiz_8rows_split16_opaque(src8.view_of(), 0, 32, 32, 0, w_op, wts_op, qw_op.view_of(), qo_op, 2, mut cache, offs)
+    for r in 0..8u64 {
+        let co = offs[r]
+        let sr = (10 + r.to_i32() * 5) * 1000 + 4 * 2000
+        let sg: i32 = 20 * 1000 + 5 * 2000
+        let sb: i32 = 30 * 1000 + 6 * 2000
+        let sa: i32 = 255 * 3000
+        let e0: [i32; 4] = [sr, sg, sb, sa]
+        let e1: [i32; 4] = [sr + 1000, sg + 2000, sb + 3000, sa + 127_500]
+        for c in 0..4u64 {
+            assert std.bytes.load_u16_le(cache.view_of(), co + c * 2) == e0[c].to_u16()
+            assert std.bytes.load_u16_le(cache.view_of(), co + 32 + c * 2) == ((e0[c] + 32768) >> 16).to_u16()
+            assert std.bytes.load_u16_le(cache.view_of(), co + 8 + c * 2) == e1[c].to_u16()
+            assert std.bytes.load_u16_le(cache.view_of(), co + 40 + c * 2) == ((e1[c] + 32768) >> 16).to_u16()
+        }
+    }
+    assert cache[512] == sent
+
+    // 2. horiz_8rows_split16_alpha: count=2 with non-opaque alpha (128, 64).
+    let src_a8 = Vec.filled(8 * 16, 0u8)
+    let pm8 = Vec.filled(8 * 64, 0u8)
+    for r in 0..8u64 {
+        let sb = r * 16
+        src_a8[sb] = (20 + r * 10).to_u8(); src_a8[sb + 1] = 50u8; src_a8[sb + 2] = 200u8; src_a8[sb + 3] = 128u8
+        src_a8[sb + 4] = 10u8; src_a8[sb + 5] = 80u8; src_a8[sb + 6] = 40u8; src_a8[sb + 7] = 64u8
+        let pm_row = pm8.slice_mut(r * 64, r * 64 + 64)
+        image.stage_row_alpha_lin(src_a8.view_of()[sb..sb + 16], 2, mut pm_row)
+    }
+    let cache_a = Vec.filled(8 * 64 + 16, sent)
+    let w_a2 = [image.Window { start: 0, offset: 0, count: 2 }]
+    let qo_a2: [u32; 1] = [0u32]
+    image.horiz_8rows_split16_alpha(pm8.view_of(), 64, 64, 0, w_a2, qw_op.view_of()[0..16], qo_a2, 1, mut cache_a, offs)
+    for r in 0..8u64 {
+        let co = offs[r]
+        let r0 = (20 + r.to_i32() * 10) * 128 - 32768
+        let g0 = 50 * 128 - 32768
+        let b0 = 200 * 128 - 32768
+        let r1 = 10 * 64 - 32768
+        let g1 = 80 * 64 - 32768
+        let b1 = 40 * 64 - 32768
+        let ea: [i32; 4] = [r0 * 1000 + r1 * 2000, g0 * 1000 + g1 * 2000, b0 * 1000 + b1 * 2000, 128 * 1000 + 64 * 2000]
+        for c in 0..4u64 {
+            assert std.bytes.load_u16_le(cache_a.view_of(), co + c * 2) == ea[c].to_u16()
+            assert std.bytes.load_u16_le(cache_a.view_of(), co + 32 + c * 2) == ((ea[c] + 32768) >> 16).to_u16()
+        }
+    }
+    assert cache_a[512] == sent
+
+    // 3. horiz_4rows_vfirst_opaque & horiz_1row_vfirst (.Opaque): count=2, non-zero lo/hi.
+    let qw_half: Vec<i16> = Vec.with_capacity(16)
+    image.push_quad16(mut qw_half, 8192i16, 8192i16, 0i16, 0i16)
+    let row_b: u64 = 64
+    let tlo = Vec.filled(4 * row_b, 0u8)
+    let thi = Vec.filled(4 * row_b, 0u8)
+    for r in 0..4u64 {
+        let rb = r * row_b
+        let rv = (40 + r.to_i32() * 10) * 16384
+        let rv1 = (100 + r.to_i32() * 10) * 16384
+        let p0: [i32; 4] = [rv, 80 * 16384, 120 * 16384, 255 * 16384]
+        let p1: [i32; 4] = [rv1, 160 * 16384, 200 * 16384, 255 * 16384]
+        for c in 0..4u64 {
+            std.bytes.store_u16_le_slice(mut tlo, rb + c * 4, p0[c].to_u16())
+            std.bytes.store_u16_le_slice(mut thi, rb + c * 4, ((p0[c] + 32768) >> 16).to_u16())
+            std.bytes.store_u16_le_slice(mut tlo, rb + c * 4 + 2, p1[c].to_u16())
+            std.bytes.store_u16_le_slice(mut thi, rb + c * 4 + 2, ((p1[c] + 32768) >> 16).to_u16())
+        }
+    }
+    let out4 = Vec.filled(20, sent)
+    image.horiz_4rows_vfirst_opaque(tlo.view_of(), thi.view_of(), row_b, row_b, w_a2, qw_half.view_of(), qo_a2, 1, mut out4, 4)
+    for r in 0..4u64 {
+        assert out4[r * 4] == (70 + r * 10).to_u8()
+        assert out4[r * 4 + 1] == 120u8
+        assert out4[r * 4 + 2] == 160u8
+        assert out4[r * 4 + 3] == 255u8
+    }
+    assert out4[16] == sent
+    let out1 = Vec.filled(8, sent)
+    let di_dummy = Vec.filled(4, 0i32)
+    image.horiz_1row_vfirst(tlo.view_of()[row_b..row_b * 2], thi.view_of()[row_b..row_b * 2], w_a2, qw_half.view_of(), qo_a2, 1, .Opaque, mut out1, mut di_dummy)
+    assert out1[0] == 80u8 && out1[1] == 120u8 && out1[2] == 160u8 && out1[3] == 255u8 && out1[4] == sent
+
+    // 4. horiz_4rows_vfirst_alpha & horiz_1row_vfirst (.Alpha): count=2, non-opaque alpha.
+    let alo4 = Vec.filled(4 * row_b, 0u8)
+    let ahi4 = Vec.filled(4 * row_b, 0u8)
+    for r in 0..4u64 {
+        let rb = r * row_b
+        let r0 = (60 + r.to_i32() * 10) * 128 - 32768
+        let r1 = (20 + r.to_i32() * 10) * 64 - 32768
+        let a0: i32 = 128
+        let a1: i32 = 64
+        let p0: [i32; 4] = [r0 * 16384, (50 * 128 - 32768) * 16384, (200 * 128 - 32768) * 16384, a0 * 16384]
+        let p1: [i32; 4] = [r1 * 16384, (80 * 64 - 32768) * 16384, (40 * 64 - 32768) * 16384, a1 * 16384]
+        for c in 0..4u64 {
+            std.bytes.store_u16_le_slice(mut alo4, rb + c * 4, p0[c].to_u16())
+            std.bytes.store_u16_le_slice(mut ahi4, rb + c * 4, ((p0[c] + 32768) >> 16).to_u16())
+            std.bytes.store_u16_le_slice(mut alo4, rb + c * 4 + 2, p1[c].to_u16())
+            std.bytes.store_u16_le_slice(mut ahi4, rb + c * 4 + 2, ((p1[c] + 32768) >> 16).to_u16())
+        }
+    }
+    let di4 = Vec.filled(20, -9i32)
+    image.horiz_4rows_vfirst_alpha(alo4.view_of(), ahi4.view_of(), row_b, row_b, w_a2, qw_half.view_of(), qo_a2, 1, mut di4, 4)
+    for r in 0..4u64 {
+        let exp_r = ((60 + r.to_i32() * 10) * 128 + (20 + r.to_i32() * 10) * 64) / 2
+        assert di4[r * 4] == exp_r && di4[r * 4 + 1] == 5760i32 && di4[r * 4 + 2] == 14_080i32 && di4[r * 4 + 3] == 96i32
+    }
+    assert di4[16] == -9i32
+    let di1 = Vec.filled(8, -9i32)
+    let out_dummy = Vec.filled(4, 0u8)
+    image.horiz_1row_vfirst(alo4.view_of()[0..row_b], ahi4.view_of()[0..row_b], w_a2, qw_half.view_of(), qo_a2, 1, .Alpha, mut out_dummy, mut di1)
+    assert di1[0] == 4480i32 && di1[1] == 5760i32 && di1[2] == 14_080i32 && di1[3] == 96i32 && di1[4] == -9i32
+
+    // 5. Direct checks for vadd4_w and vsar4_w (wrapping + masked shift count).
+    let va = std.simd.i32x4.from_array([2_147_483_647, -2_147_483_648, 100, -50])
+    let vb = std.simd.i32x4.from_array([1, -1, 200, 25])
+    let vs = image.vadd4_w(va, vb).to_array()
+    assert vs[0] == -2_147_483_648 && vs[1] == 2_147_483_647 && vs[2] == 300 && vs[3] == -25
+    let sx = std.simd.i32x4.from_array([-16, 256, -1, -2_147_483_648])
+    let sk = std.simd.i32x4.from_array([2, 4, 3, 16])
+    let sr = image.vsar4_w(sx, sk).to_array()
+    assert sr[0] == -4 && sr[1] == 16 && sr[2] == -1 && sr[3] == -32_768
+    let sm = image.vsar4_w(sx, std.simd.i32x4.from_array([32, 31, 31, 31])).to_array()
+    assert sm[0] == -16 && sm[1] == 0 && sm[2] == -1 && sm[3] == -1
+}
+
+test "w6 resize helpers guard invalid spans and produce exact results" {
+    let sent: u8 = 0x6bu8
+    // store_vfirst_group pair-interleaved order: [R0, R1, G0, G1, B0, B1, A0, A1, R2, R3, ...]
+    let va = std.simd.i32x8.from_array([10, 20, 30, 40, 100, 110, 120, 130])
+    let vb = std.simd.i32x8.from_array([11, 21, 31, 41, 101, 111, 121, 131])
+    let lo = Vec.filled(64, sent); let hi = Vec.filled(64, sent)
+    image.store_vfirst_group(va, vb, mut lo, mut hi, 0)
+    assert std.bytes.load_u16_le(lo.view_of(), 0).to_i16() == 10i16
+    assert std.bytes.load_u16_le(lo.view_of(), 2).to_i16() == 11i16
+    assert std.bytes.load_u16_le(lo.view_of(), 4).to_i16() == 20i16
+    assert std.bytes.load_u16_le(lo.view_of(), 6).to_i16() == 21i16
+    assert std.bytes.load_u16_le(lo.view_of(), 16).to_i16() == 100i16
+    assert std.bytes.load_u16_le(lo.view_of(), 18).to_i16() == 101i16
+    assert lo[32] == sent
+
+    // vert_u8_sym_acc4, vert_u8_sym_acc2_c_store, vert_u8_acc8, vert_u8_acc8_store.
+    let u8s = Vec.filled(8 * 16, 0u8)
+    for r in 0..8u64 { for c in 0..16u64 { u8s[r * 16 + c] = (r + 1).to_u8() } }
+    let w12 = std.simd.i16x16.from_array([2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3])
+    let w34 = std.simd.i16x16.from_array([5, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, 7, 5, 7])
+    let w56 = std.simd.i16x16.from_array([11, 13, 11, 13, 11, 13, 11, 13, 11, 13, 11, 13, 11, 13, 11, 13])
+    let w78 = std.simd.i16x16.from_array([17, 19, 17, 19, 17, 19, 17, 19, 17, 19, 17, 19, 17, 19, 17, 19])
+    let wcz = std.simd.i16x16.from_array([4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0])
+    let acc = Vec.filled(32, -7i32)
+    let lo2 = Vec.filled(64, sent); let hi2 = Vec.filled(64, sent)
+    image.vert_u8_sym_acc4(u8s.view_of(), 0, 16, 32, 48, 64, 80, 96, 113, w12, w34, 1, true, mut acc)
+    image.vert_u8_sym_acc2_c_store(u8s.view_of(), 0, 16, 32, 48, 113, w12, wcz, 1, true, acc.view_of(), mut lo2, mut hi2)
+    image.vert_u8_acc8(u8s.view_of(), 0, 16, 32, 48, 64, 80, 96, 113, w12, w34, w56, w78, 1, true, mut acc)
+    image.vert_u8_acc8_store(u8s.view_of(), 0, 16, 32, 48, 64, 80, 96, 112, w12, w34, w56, w78, 1, true, acc.view_of(), mut lo2[0..31], mut hi2)
+    for i in 0..32u64 { assert acc[i] == -7i32 }
+    for i in 0..64u64 { assert lo2[i] == sent && hi2[i] == sent }
+    // (1+8)*2 + (2+7)*3 + (3+6)*5 + (4+5)*7 = 9 * 17 = 153
+    image.vert_u8_sym_acc4(u8s.view_of(), 0, 112, 16, 96, 32, 80, 48, 64, w12, w34, 1, true, mut acc)
+    assert acc[0] == 153i32 && acc[15] == 153i32 && acc[16] == -7i32
+    // 153 + (1+4)*2 + (2+3)*3 + 5*4 = 153 + 10 + 15 + 20 = 198
+    image.vert_u8_sym_acc2_c_store(u8s.view_of(), 0, 48, 16, 32, 64, w12, wcz, 1, false, acc.view_of(), mut lo2, mut hi2)
+    assert std.bytes.load_u16_le(lo2.view_of(), 0).to_i16() == 198i16 && lo2[32] == sent
+    // 1*2 + 2*3 + 3*5 + 4*7 + 5*11 + 6*13 + 7*17 + 8*19 = 455
+    image.vert_u8_acc8(u8s.view_of(), 0, 16, 32, 48, 64, 80, 96, 112, w12, w34, w56, w78, 1, true, mut acc)
+    assert acc[0] == 455i32
+    image.vert_u8_acc8_store(u8s.view_of(), 0, 16, 32, 48, 64, 80, 96, 112, w12, w34, w56, w78, 1, false, acc.view_of(), mut lo2, mut hi2)
+    assert std.bytes.load_u16_le(lo2.view_of(), 0).to_i16() == 910i16 && lo2[32] == sent
+
+    // vert_i16_acc8 & vert_i16_acc8_store.
+    let pms = Vec.filled(8 * 32, 0u8)
+    for r in 0..8u64 { for c in 0..16u64 { std.bytes.store_u16_le_slice(mut pms, r * 32 + c * 2, ((r + 1) * 10).to_u16()) } }
+    let acci = Vec.filled(32, -3i32)
+    image.vert_i16_acc8(pms.view_of(), 0, 32, 64, 96, 128, 160, 192, 225, w12, w34, w56, w78, 1, true, mut acci)
+    image.vert_i16_acc8_store(pms.view_of(), 0, 32, 64, 96, 128, 160, 192, 225, w12, w34, w56, w78, 1, true, acci.view_of(), mut lo2, mut hi2)
+    assert acci[0] == -3i32
+    image.vert_i16_acc8(pms.view_of(), 0, 32, 64, 96, 128, 160, 192, 224, w12, w34, w56, w78, 1, true, mut acci)
+    assert acci[0] == 4550i32
+    image.vert_i16_acc8_store(pms.view_of(), 0, 32, 64, 96, 128, 160, 192, 224, w12, w34, w56, w78, 1, false, acci.view_of(), mut lo2, mut hi2)
+    assert std.bytes.load_u16_le(lo2.view_of(), 0).to_i16() == 9100i16 && lo2[32] == sent
+
+    // emit_unpremul_planar_row, flush_planar_alpha_blk, vert_split16_6_fill_planar, vertical_6pair_alpha_fill_planar, store_split16_8.
+    let pr = [0i32; 12]; let pg = [0i32; 12]; let pb = [0i32; 12]; let pa = [0i32; 12]
+    for i in 0..12u64 {
+        let a = if i == 0 { 0i32 } else if i == 5 { 128i32 } else { 255i32 }
+        pr[i] = 100 * a; pg[i] = 50 * a; pb[i] = 200 * a; pa[i] = a
+    }
+    let out = Vec.filled(64, sent)
+    image.emit_unpremul_planar_row(pr, pg, pb, pa, 0, mut out)
+    image.emit_unpremul_planar_row(pr, pg, pb, pa, 1, mut out[0..31])
+    image.flush_planar_alpha_blk(pr, pg, pb, pa, 0, mut out, 0)
+    image.flush_planar_alpha_blk(pr, pg, pb, pa, 3, mut out, 20)
+    image.flush_planar_alpha_blk(pr[0..11], pg, pb, pa, 3, mut out, 0)
+    for i in 0..64u64 { assert out[i] == sent }
+    image.flush_planar_alpha_blk(pr, pg, pb, pa, 3, mut out, 0)
+    assert out[0] == 0u8 && out[3] == 0u8
+    assert out[20] == 100u8 && out[21] == 50u8 && out[22] == 200u8 && out[23] == 128u8
+    assert out[44] == 100u8 && out[47] == 255u8 && out[48] == sent
+
+    let cbuf = Vec.filled(64, 0u8)
+    image.vert_split16_6_fill_planar(cbuf.view_of(), 0, 0, 0, 0, 0, 0, w12, w34, w56, 0, mut pr, mut pg, mut pb, mut pa)
+    image.vert_split16_6_fill_planar(cbuf.view_of()[0..63], 0, 0, 0, 0, 0, 0, w12, w34, w56, 1, mut pr, mut pg, mut pb, mut pa)
+    let ws192 = Vec.filled(192, 0u8); let s128 = Vec.filled(128, 0u8)
+    image.vertical_6pair_alpha_fill_planar(s128.view_of()[0..127], s128.view_of(), s128.view_of(), s128.view_of(), s128.view_of(), s128.view_of(), ws192.view_of(), 1, mut pr, mut pg, mut pb, mut pa)
+    image.vertical_6pair_alpha_fill_planar(s128.view_of(), s128.view_of(), s128.view_of(), s128.view_of(), s128.view_of(), s128.view_of(), ws192.view_of()[0..191], 1, mut pr, mut pg, mut pb, mut pa)
+    let cache = Vec.filled(72, sent); let z8 = std.simd.i32x8.splat(0)
+    image.store_split16_8(z8, z8, z8, z8, mut cache[0..39], 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    image.store_split16_8(z8, z8, z8, z8, mut cache[0..64], 0, 0, 0, 0, 0, 0, 0, 25, 0)
+    for i in 0..72u64 { assert cache[i] == sent }
+    image.store_split16_8(z8, z8, z8, z8, mut cache, 0, 8, 16, 24, 0, 8, 16, 24, 0)
+    assert cache[0] == 0u8 && cache[63] == 0u8 && cache[64] == sent
+
+    // Even-multiple-of-8 symmetric opaque resize (nz == 8, 16) + odd width tail match resize_test_i64.
+    for dim in [(8u32, 8u32, 1u32, 1u32), (8u32, 8u32, 3u32, 3u32), (16u32, 16u32, 1u32, 1u32), (19u32, 17u32, 5u32, 5u32), (1u32, 1u32, 1u32, 1u32)] {
+        let img = image.Image { w: dim.0, h: dim.1, pixels: l4_pattern(dim.0, dim.1) }
+        let fast = image.resize(img, dim.2, dim.3)?
+        let ref_img = resize_test_i64(img, dim.2, dim.3)?
+        assert fast.pixels == ref_img.pixels
+    }
+}

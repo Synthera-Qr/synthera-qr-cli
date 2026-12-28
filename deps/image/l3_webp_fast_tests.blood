@@ -1,0 +1,1408 @@
+namespace image
+
+/// Reference scalar predictor used to check the fused 16-bit lane spans.
+@overflow(wrap)
+priv fn l3_ref_predict_span(mut pixels: [u32], start: u64, end: u64, back: u64, mode: u32) {
+    for at in start..end {
+        let left = pixels[at - 1]
+        let top = pixels[at - back]
+        let top_left = pixels[at - back - 1]
+        let top_right = pixels[at - back + 1]
+        pixels[at] = add_bytes(pixels[at], webp_predict(mode, left, top, top_left, top_right))
+    }
+}
+
+priv fn l3_pattern(count: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(count, 0)
+    let rng: std.rand.Rng = std.rand.seeded(0x1234_5678u64)
+    for i in 0..count {
+        out[i] = (rng.next() >> 32).to_u32()
+    }
+    out
+}
+
+priv fn l3_single_group_info(g: view WebpHuffTree, r: view WebpHuffTree, b: view WebpHuffTree, a: view WebpHuffTree, d: view WebpHuffTree) -> WebpHuffInfo {
+    let roots: Vec<u32> = Vec.filled(5 * 256, 0u32)
+    let sub_pool: Vec<u32> = []
+    let simple: Vec<u32> = [g.simple, r.simple, b.simple, a.simple, d.simple]
+    let fast_roots: Vec<u16> = Vec.filled(1024, 0u16)
+    let sub_bases: Vec<u32> = [0, 0, 0, 0]
+    let fast_ok: Vec<u8> = [1u8]
+    for i in 0..256u64 {
+        roots[i] = g.root[i]
+        roots[256 + i] = r.root[i]
+        roots[512 + i] = b.root[i]
+        roots[768 + i] = a.root[i]
+        roots[1024 + i] = d.root[i]
+    }
+    let rv = roots.view_of()
+    let fv = fast_roots.view_of_mut()
+    let _ = webp_pack_fast_root(rv[0..256], 0, true, mut fv[0..256])
+    let _ = webp_pack_fast_root(rv[256..512], 0, false, mut fv[256..512])
+    let _ = webp_pack_fast_root(rv[512..768], 0, false, mut fv[512..768])
+    let _ = webp_pack_fast_root(rv[768..1024], 0, false, mut fv[768..1024])
+    WebpHuffInfo {
+        xsize: 1,
+        bits: 0,
+        cache_bits: 0,
+        groups_count: 1,
+        cache: [],
+        entropy: [],
+        roots: move roots,
+        sub_pool: move sub_pool,
+        simple: move simple,
+        fast_roots: move fast_roots,
+        sub_bases: move sub_bases,
+        fast_ok: move fast_ok,
+        combos: [],
+    }
+}
+
+/// Parse a 4x4 residual block. Returns 0 (initial EOB), 1 (non-EOB with DC
+/// only or an all-zero tail), 2..16 (last nonzero zigzag position + 1, so
+/// >= 2 means AC written), or 255 (dequantized coefficient overflowed i16).
+@overflow(wrap)
+priv fn vp8_parse_residuals4(
+    data: [u8],
+    mut dec: Vp8Decoder,
+    mut state: Vp8Fast,
+    flags: u32,
+    quant: u32,
+) -> u8 {
+    let pidx = ((flags & 3) << 6) | ((flags >> 5) & 4) | ((flags >> 5) & 3)
+    let prob0 = (dec.probs64[(pidx & 255).to_u64()] & 255).to_u32()
+    if vp8_fast_read(data, mut state, prob0) == 0 { return 0 }
+    vp8_parse_residuals4_nz(data, mut dec, mut state, flags, quant)
+}
+
+@overflow(wrap)
+priv fn webp_predict_span(mut pixels: [u32], start: u64, end: u64, back: u64, mode: u32) {
+    assert start < end
+    assert start > back
+    assert end <= pixels.len()
+    let n = end - start
+    assert back > n
+    let prev = Vec.filled(n + 2, 0u32)
+    let top0 = start - back - 1
+    for i in 0..n + 2 { prev[i] = pixels[top0 + i] }
+    webp_predict_span_rows(prev.view_of(), mut pixels[start - 1..end], 1, n + 1, mode)
+}
+
+priv fn webp_huff_leaf(symbol: u32) -> WebpHuffTree {
+    let tree = WebpHuffTree {}
+    webp_huff_leaf_into(mut tree, symbol)
+    tree
+}
+
+test "L3 WebP fused predictor spans match scalar modes" {
+    let modes = [5u32, 6, 7, 10, 11, 12, 13]
+    for mode in modes {
+        let fused = l3_pattern(65)
+        let scalar = l3_pattern(65)
+        let back: u64 = 13
+        let start: u64 = 14
+        let end: u64 = 23
+        webp_predict_span(mut fused.view_of_mut(), start, end, back, mode)
+        l3_ref_predict_span(mut scalar.view_of_mut(), start, end, back, mode)
+        for i in 0..65u64 { assert fused[i] == scalar[i] }
+    }
+}
+
+test "L3 WebP triple literal loop consumes table entries and stops at fallback" {
+    let triple: [u32; 1024] = [0u32; 1024]
+    for p in 0..1024u64 {
+        if p & 15 == 6 { triple[p] = (0x112233u32 << 4) | 4u32 }
+    }
+    let combos: Vec<WebpCombo> = [
+        WebpCombo { triple, pair: [0u32; 1024], mode: 2 },
+    ]
+    let combo: view WebpCombo = combos[0]
+    let pixels: Vec<u32> = Vec.filled(8, 0)
+    let pv = pixels.view_of_mut()
+    let data = [0x66u8, 0x66, 0, 0, 0, 0, 0, 0]
+    let st = webp_fast_alpha_triple(
+        0xaa00_0000, combo, mut pv[0..8], data, WebpAlphaState { byte: 0, acc: 0, fill: 0, index: 0 },
+    )
+    assert st.index == 4
+    for i in 0..4u64 { assert pixels[i] == 0xaa11_2233 }
+    assert pixels[4] == 0
+}
+
+test "L3 WebP fast literal loop stops before a short tail" {
+    let triple: [u32; 1024] = [0u32; 1024]
+    for p in 0..1024u64 {
+        if p & 15 == 6 { triple[p] = (0x445566u32 << 4) | 4u32 }
+    }
+    let combos: Vec<WebpCombo> = [
+        WebpCombo { triple, pair: [0u32; 1024], mode: 2 },
+    ]
+    let combo: view WebpCombo = combos[0]
+    let pixels: Vec<u32> = Vec.filled(8, 0)
+    let pv = pixels.view_of_mut()
+    let data = [0x66u8, 0x66, 0x66, 0x66, 0x06]
+    let st = webp_fast_alpha_triple(
+        0xaa00_0000, combo, mut pv[0..8], data, WebpAlphaState { byte: 0, acc: 0, fill: 0, index: 0 },
+    )
+    assert st.index == 0 && st.byte == 0 && st.fill == 0
+    assert pixels[0] == 0
+}
+
+test "L3 WebP pair literal loop packs alpha and uses the blue tree" {
+    let pair: [u32; 1024] = [0u32; 1024]
+    for p in 0..1024u64 {
+        if p & 15 == 6 { pair[p] = 0xaa00_0000 | (0x22u32 << 8) | (0x33u32 << 16) | 4u32 }
+    }
+    let combos: Vec<WebpCombo> = [
+        WebpCombo { triple: [0u32; 1024], pair, mode: 1 },
+    ]
+    let combo: view WebpCombo = combos[0]
+    let blue = webp_huff_leaf(9)
+    let red = webp_huff_leaf(5)
+    let pixels: Vec<u32> = Vec.filled(8, 0)
+    let pv = pixels.view_of_mut()
+    let data = [0x66u8, 0x66, 0, 0, 0, 0, 0, 0]
+    let st = webp_fast_alpha_pair(
+        combo, red.root, blue.root, [], mut pv[0..8], data,
+        WebpAlphaState { byte: 0, acc: 0, fill: 0, index: 0 },
+    )
+    assert st.index == 4
+    for i in 0..4u64 { assert pixels[i] == 0xaa33_2209 }
+    assert pixels[4] == 0
+}
+
+test "L3 WebP pair sentinel entry resolves red and blue with packed alpha" {
+    let pair: [u32; 1024] = [0u32; 1024]
+    for p in 0..1024u64 {
+        if p & 15 == 6 {
+            pair[p] = 0xaa00_0000 | 0x10 | 4u32 | (0x44u32 << 8)
+        }
+    }
+    let combos: Vec<WebpCombo> = [
+        WebpCombo { triple: [0u32; 1024], pair, mode: 1 },
+    ]
+    let combo: view WebpCombo = combos[0]
+    let blue = webp_huff_leaf(7)
+    let red = webp_huff_leaf(5)
+    let pixels: Vec<u32> = Vec.filled(8, 0)
+    let pv = pixels.view_of_mut()
+    let data = [0x66u8, 0x66, 0, 0, 0, 0, 0, 0]
+    let st = webp_fast_alpha_pair(
+        combo, red.root, blue.root, [], mut pv[0..8], data,
+        WebpAlphaState { byte: 0, acc: 0, fill: 0, index: 0 },
+    )
+    assert st.index == 4
+    for i in 0..4u64 { assert pixels[i] == 0xaa05_4407 }
+    assert pixels[4] == 0
+}
+
+test "L3 WebP decode falls back to a literal after the fast loop stops" {
+    let g = webp_huff_leaf(0x11)
+    let r = webp_huff_leaf(0x22)
+    let b = webp_huff_leaf(0x33)
+    let a = webp_huff_leaf(0xff)
+    let d = webp_huff_leaf(0)
+    let info = l3_single_group_info(g, r, b, a, d)
+    let pixels = webp_decode_data([], mut WebpBits {}, 2, 1, mut info)?
+    assert pixels.len() == 2
+    assert pixels[0] == 0xff22_1133 && pixels[1] == 0xff22_1133
+}
+
+test "L3 VP8 fast bool reservoir matches reference reads" {
+    let data = [0x12u8, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x3c, 0xc3, 0x55, 0xaa]
+    let probabilities = [128u32, 254, 1, 42, 200, 17]
+    let reference = vp8_partition(data)
+    let fast = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: -8, eof: false }
+    let rp = reference
+    let fp = fast
+    for i in 0..20u64 {
+        let p = probabilities[i % probabilities.len]
+        let expected = vp8_read_bit(mut rp, p)
+        let got = vp8_fast_read(data, mut fp, p)
+        assert got == expected
+    }
+}
+
+test "L3 VP8 fast reader matches reference across 0xFF partition guard bits" {
+    let data = [0xffu8, 0xff, 0xff, 0xa1, 0x80, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0xff, 0xfe, 0xff]
+    let probabilities = [200u32, 200, 128, 250, 1, 128]
+    let reference = vp8_partition(data)
+    let fast = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: -8, eof: false }
+    let rp = reference
+    let fp = fast
+    for i in 0..160u64 {
+        let p = probabilities[i % probabilities.len]
+        let expected = vp8_read_bit(mut rp, p)
+        let got = vp8_fast_read(data, mut fp, p)
+        assert got == expected
+    }
+}
+
+test "L3 WebP match copy handles overlapping small distances" {
+    let pixels: Vec<u32> = [10u32, 20, 30, 40, 0, 0, 0, 0, 0, 0]
+    webp_copy_match(mut pixels.view_of_mut(), 4, 1, 3)
+    assert pixels[4] == 40 && pixels[5] == 40 && pixels[6] == 40
+    let pixels2: Vec<u32> = [1u32, 2, 3, 4, 0, 0, 0, 0, 0, 0]
+    webp_copy_match(mut pixels2.view_of_mut(), 4, 2, 6)
+    assert pixels2[4] == 3 && pixels2[5] == 4 && pixels2[6] == 3 && pixels2[7] == 4 && pixels2[8] == 3 && pixels2[9] == 4
+    let pixels3: Vec<u32> = [1u32, 2, 3, 4, 0, 0, 0, 0, 0, 0]
+    webp_copy_match(mut pixels3.view_of_mut(), 4, 4, 3)
+    assert pixels3[4] == 1 && pixels3[5] == 2 && pixels3[6] == 3
+}
+
+priv fn l3_smooth_bytes(count: u64, seed: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(count, 0)
+    let rng: std.rand.Rng = std.rand.seeded(seed.to_u64())
+    let value: u8 = 100
+    for i in 0..count {
+        let delta = ((rng.next() >> 56) & 7).to_i32() - 3
+        value = ((value.to_i32() + delta) & 255).to_u8()
+        out[i] = value
+    }
+    out
+}
+
+test "L3 VP8 vertical filter matches the scalar edge loop" {
+    for count in [5u32, 8, 16] {
+        for seed in [7u32, 91] {
+            for four in [false, true] {
+                for image_rs in [false, true] {
+                    let vertical = l3_smooth_bytes(272, seed)
+                    let scalar = l3_smooth_bytes(272, seed)
+                    let hlevel: i32 = if four { 0 } else { 2 }
+                    vp8_filter246_vertical(mut vertical.view_of_mut(), count, 200, 200, hlevel, 4, 17, four, image_rs)
+                    vp8_filter246_loop(mut scalar.view_of_mut(), count, 200, 200, hlevel, 4, 17, 1, four, image_rs)
+                    for i in 0..272u64 { assert vertical[i] == scalar[i] }
+                }
+            }
+        }
+    }
+}
+
+test "L3 WebP decode refills 4..7-byte tail after fast loop exits" {
+    for tail_len in [4u64, 5, 6, 7] {
+        let green = WebpHuffTree {}
+        webp_huff_table_into([0u32 | (1 << 16) | (0 << 20), 1u32 | (1 << 16) | (4 << 20)], mut green)
+        let r = webp_huff_leaf(0x22)
+        let b = webp_huff_leaf(0x33)
+        let a = webp_huff_leaf(0xff)
+        let d = webp_huff_leaf(0)
+        let info = l3_single_group_info(green, r, b, a, d)
+        let data: Vec<u8> = Vec.filled(tail_len, 0x05u8)
+        let pixels = webp_decode_data(data.view_of(), mut WebpBits {}, 4, 1, mut info)?
+        assert pixels[0] == 0xff22_0433
+        assert pixels[1] == 0xff22_0033
+        assert pixels[2] == 0xff22_0433
+        assert pixels[3] == 0xff22_0033
+    }
+}
+
+test "L3 WebP predictor spans match scalar for all 14 modes and varied widths" {
+    for mode in 0..14u32 {
+        for span in [1u64, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23] {
+            let back = span + 2
+            let count = back * 3
+            let fused = l3_pattern(count)
+            let scalar = l3_pattern(count)
+            let start = back + 1
+            let end = start + span
+            webp_predict_span(mut fused.view_of_mut(), start, end, back, mode)
+            l3_ref_predict_span(mut scalar.view_of_mut(), start, end, back, mode)
+            for i in 0..count { assert fused[i] == scalar[i] }
+        }
+    }
+}
+
+test "L3 WebP fused color index to RGBA matches apply_transform across 1/2/4/8-bit palettes" {
+    for tsize in [1u64, 2, 3, 4, 5, 16, 17, 200, 256] {
+        let table = l3_pattern(tsize)
+        let wb = webp_palette_width_bits(tsize)
+        for w in [1u32, 2, 3, 5, 8, 9, 16, 17, 33] {
+            let h: u32 = 3
+            let pw = webp_subsample(w, wb)
+            let src = l3_pattern((pw * h).to_u64())
+            let ref_px = webp_apply_transform(
+                WebpTransform { kind: 3, bits: wb, width: w, table: table.clone() },
+                src.clone(),
+                h,
+            )?
+            let stride = (w.to_u64() + 5) * 4
+            let left: u32 = 2
+            let top: u32 = 1
+            let dst: Vec<u8> = Vec.filled(stride * (h.to_u64() + 2), 0x5au8)
+            webp_color_index_to_rgba(w, h, table.view_of(), src.view_of(), left, top, stride, mut dst.view_of_mut())?
+            for y in 0..h.to_u64() {
+                for x in 0..w.to_u64() {
+                    let argb = ref_px[y * w.to_u64() + x]
+                    let off = (y + top.to_u64()) * stride + (x + left.to_u64()) * 4
+                    assert dst[off] == ((argb >> 16) & 255).to_u8()
+                    assert dst[off + 1] == ((argb >> 8) & 255).to_u8()
+                    assert dst[off + 2] == (argb & 255).to_u8()
+                    assert dst[off + 3] == (argb >> 24).to_u8()
+                }
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn l3_color_delta_ref(coef: u32, channel: u32) -> u32 {
+    let c = ((coef & 255).to_u8()).to_i8().to_i32()
+    let v = ((channel & 255).to_u8()).to_i8().to_i32()
+    ((c * v) >> 5).to_u32() & 255
+}
+
+test "L3 WebP color transform SIMD matches scalar formula across tile edges" {
+    let w: u32 = 19
+    let h: u32 = 7
+    let bits: u32 = 2
+    let tw = webp_subsample(w, bits)
+    let th = webp_subsample(h, bits)
+    let table = l3_pattern((tw * th).to_u64())
+    let input = l3_pattern((w * h).to_u64())
+    let got = webp_apply_color_transform(w, h, bits, table.view_of(), input.clone())?
+    for y in 0..h {
+        for x in 0..w {
+            let p = input[(y * w + x).to_u64()]
+            let elem = table[((y >> bits) * tw + (x >> bits)).to_u64()]
+            let g = (p >> 8) & 255
+            let r0 = (p >> 16) & 255
+            let b0 = p & 255
+            let r1 = (r0 + l3_color_delta_ref(elem & 255, g)) & 255
+            let b1 = (b0 + l3_color_delta_ref((elem >> 8) & 255, g) + l3_color_delta_ref((elem >> 16) & 255, r1)) & 255
+            let want = (p & 0xff00_0000) | (r1 << 16) | (g << 8) | b1
+            assert got[(y * w + x).to_u64()] == want
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn l3_cache_slot(p: u32, shift: u32) -> u64 { ((p * 0x1e35_a7bd) >> shift).to_u64() }
+
+test "L3 WebP fill cache hashes every pixel for cache_bits 1..11" {
+    let pixels = l3_pattern(37)
+    for cb in 1..12u32 {
+        let shift = 32 - cb
+        let size = 1u64 << cb
+        let got: Vec<u32> = Vec.filled(size, 0u32)
+        let want: Vec<u32> = Vec.filled(size, 0u32)
+        webp_fill_cache(pixels.view_of(), 3, 35, mut got.view_of_mut(), shift)
+        for i in 3..35u64 {
+            let p = pixels[i]
+            let idx = l3_cache_slot(p, shift)
+            want[idx] = p
+        }
+        for i in 0..size { assert got[i] == want[i] }
+    }
+}
+
+test "L3 WebP fast direct RGB handles zero alpha, subtable codes, and stop sentinel" {
+    // Green: 0b0 (len 1) -> 0x11, 0b01 (len 2) -> 0x22, 0b11 (len 2) -> 256 (stop sentinel 0x10)
+    // Red: 9-bit code 0x000 -> 0x44, 9-bit code 0x100 -> 0x55; Blue: singleton 0x77
+    let g_root: [u32; 256] = [0u32; 256]
+    let r_root: [u32; 256] = [0u32; 256]
+    let b_root: [u32; 256] = [0u32; 256]
+    let sub_pool: Vec<u32> = []
+    let _ = webp_huff_table_flat([0u32 | (1 << 16) | (0x11 << 20), 1u32 | (2 << 16) | (0x22 << 20), 3u32 | (2 << 16) | (256 << 20)], mut g_root, mut sub_pool)
+    let sb0 = sub_pool.len()
+    let _ = webp_huff_table_flat([0u32 | (1 << 16) | (0x77 << 20), 1u32 | (1 << 16) | (0x88 << 20)], mut b_root, mut sub_pool)
+    for i in 0..256u64 { r_root[i] = (0x44u32 << 8) | 1 }
+    // Put a 9-bit subtable on r_root[0] pointing into sub_pool[sb0..sb0+2]
+    let sb1 = sub_pool.len()
+    sub_pool.push((0x99u32 << 8) | 9)
+    sub_pool.push((0xaau32 << 8) | 9)
+    r_root[0] = (sb1.to_u32() << 8) | 0x80 | 1
+    let fast: Vec<u16> = Vec.filled(768, 0u16)
+    let fv = fast.view_of_mut()
+    let ok0 = webp_pack_fast_root(g_root, 0, true, mut fv[0..256])
+    let ok1 = webp_pack_fast_root(r_root, sb1.to_u32(), false, mut fv[256..512])
+    let ok2 = webp_pack_fast_root(b_root, 0, false, mut fv[512..768])
+    assert ok0 && ok1 && ok2
+    // Pixel 0: g=0 (1b -> 0x11), r=0b1_00000000 (9b -> 0xaa), b=0 (1b -> 0x77)
+    // Next bits: g=0b11 (2b -> 256 sentinel -> stop!)
+    let bits: u64 = 0u64 | (0x100u64 << 1) | (0u64 << 10) | (0x3u64 << 11)
+    let data = [0u8; 16]
+    std.bytes.store_u64_le_slice(mut data, 0, bits)
+    let pixels: Vec<u32> = Vec.filled(4, 0u32)
+    let st = webp_fast_direct_rgb(0u32, fast.view_of(), sub_pool.view_of(), sb0, sb1, 0, mut pixels.view_of_mut(), data, WebpAlphaState { byte: 0, acc: 0, fill: 0, index: 0 })
+    assert st.index == 1 && pixels[0] == 0x00aa_1177 && pixels[1] == 0
+}
+
+test "L3 WebP residuals opaque detection catches alpha 254 at every position" {
+    let w: u32 = 13
+    let h: u32 = 4
+    let img = Image { w, h, pixels: Vec.filled((w * h * 4).to_u64(), 255u8) }
+    let (_, op0) = webp_residuals_with_opaque(img)
+    assert op0
+    for pos in [(0u32, 0u32), (12, 0), (0, 2), (5, 2), (11, 3), (12, 3)] {
+        let off = ((pos.1 * w + pos.0) * 4 + 3).to_u64()
+        img.pixels[off] = 254u8
+        let (_, op) = webp_residuals_with_opaque(img)
+        assert !op
+        let encoded = webp_encode(img)?
+        let decoded = decode(encoded.view_of(), Caps.default())?
+        assert decoded.pixels[off] == 254u8
+        img.pixels[off] = 255u8
+    }
+}
+
+test "L3 VP8 sync_probs64 matches token_prob layout and parse_residuals4 edge cases" {
+    let dec = vp8_decoder([], 16, 16, 0)
+    dec.token_prob[0] = 17
+    dec.token_prob[7] = 233
+    dec.token_prob[33] = 99
+    vp8_sync_probs64(mut dec)
+    assert (dec.probs64[0] & 255) == 17
+    assert ((dec.probs64[0] >> 56) & 255) == 233
+    assert (dec.probs64[4] & 255) == 99
+
+    // Empty block (all-zero bits with prob 255 -> first EOB bit is 0 -> returns 0)
+    let zdata = [0u8; 16]
+    let st0 = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: -8, eof: false }
+    dec.probs64[0] = 255u64
+    assert vp8_parse_residuals4(zdata, mut dec, mut st0, 0, 4 | (4 << 16)) == 0
+
+    // Non-EOB followed strictly by DCT_0 until n == 16 must still return 1 (not 0),
+    // mark neighbor nz_mask on block (3,3) (bit 3 = 8), and set residual_skip == false
+    // while leaving nz_ac_mask == 0 and all coefficients zero.
+    let zero_tail = [1u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let nz_quant = Vp8Quant { y1dc: 4, y1ac: 4, y2dc: 4, y2ac: 4, uvdc: 4, uvac: 4 }
+    let dec_zt = vp8_decoder([], 16, 16, 0)
+    dec_zt.quant[0] = nz_quant
+    dec_zt.up_mb.push(Vp8Mb { pred: [0; 4], nz_mask: 0, nz_y16: 0 })
+    dec_zt.use_pred_y16 = false
+    for i in 0..1056u64 { dec_zt.token_prob[i] = 128 }
+    // Plane 3 (Y1 without Y2), band 0, ctx 0: offset ((3 << 3) * 3) * 11 = 792
+    dec_zt.token_prob[792] = 1
+    vp8_sync_probs64(mut dec_zt)
+    let st1 = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: -8, eof: false }
+    assert vp8_parse_residuals4(zero_tail, mut dec_zt, mut st1, 3, 4 | (4 << 16)) == 1
+    // Trigger not_eob=1 + 16 DCT_0 on Y1 block (3,3) (15 EOB zeros, then 1, then zeros at prob=128)
+    dec_zt.token_prob[792] = 128
+    vp8_sync_probs64(mut dec_zt)
+    let b15_data = [0u8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let st_mb = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: -8, eof: false }
+    let skip = vp8_parse_residuals(b15_data, mut st_mb, 0, mut dec_zt)?
+    assert !skip && st_mb.bits == 9
+    assert dec_zt.left_mb.nz_mask == 8 && dec_zt.up_mb[0].nz_mask == 8
+    assert dec_zt.nz_ac_mask == 0 && dec_zt.nz_dc_mask == 0
+    for i in 0..400u64 { assert dec_zt.coeff[i] == 0 }
+
+    // Same not_eob=1 + all-DCT_0 on Y2 sets nz_y16 == 1 and stays out of any_nz (skip == true)
+    let dec_y2 = vp8_decoder([], 16, 16, 0)
+    dec_y2.quant[0] = nz_quant
+    dec_y2.up_mb.push(Vp8Mb { pred: [0; 4], nz_mask: 0, nz_y16: 0 })
+    dec_y2.use_pred_y16 = true
+    for i in 0..1056u64 { dec_y2.token_prob[i] = 128 }
+    // Plane 1 (Y2), band 0, ctx 0: offset ((1 << 3) * 3) * 11 = 264
+    dec_y2.token_prob[264] = 1
+    vp8_sync_probs64(mut dec_y2)
+    let st_y2 = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: -8, eof: false }
+    let skip_y2 = vp8_parse_residuals(zero_tail, mut st_y2, 0, mut dec_y2)?
+    assert skip_y2 && dec_y2.left_mb.nz_y16 == 1 && dec_y2.up_mb[0].nz_y16 == 1
+    assert dec_y2.y2_dirty && dec_y2.nz_ac_mask == 0 && dec_y2.nz_dc_mask == 0
+
+    // Empty Y2 block bypasses vp8_inverse_wht (seeded coeff[384] is not propagated into coeff[0])
+    let dec_y2e = vp8_decoder([], 16, 16, 0)
+    dec_y2e.quant[0] = nz_quant
+    dec_y2e.up_mb.push(Vp8Mb { pred: [0; 4], nz_mask: 0, nz_y16: 0 })
+    dec_y2e.use_pred_y16 = true
+    for i in 0..1056u64 { dec_y2e.token_prob[i] = 128 }
+    vp8_sync_probs64(mut dec_y2e)
+    dec_y2e.coeff[384] = 77
+    let st_y2e = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: -8, eof: false }
+    let skip_y2e = vp8_parse_residuals(zdata, mut st_y2e, 0, mut dec_y2e)?
+    assert skip_y2e && !dec_y2e.y2_dirty && dec_y2e.left_mb.nz_y16 == 0 && dec_y2e.up_mb[0].nz_y16 == 0
+    assert dec_y2e.coeff[0] == 0
+
+    // Empty dimensions on webp_residuals_with_opaque match baseline (no trap)
+    let (empty_res, empty_op) = webp_residuals_with_opaque(Image { w: 0, h: 0, pixels: [] })
+    assert empty_res.len() == 0 && empty_op
+
+    // Dequantized i16 overflow (all-0xff stream, prob=1 -> cat6, mag=2114, -2114*20=-42280)
+    let ovf_data = [0xffu8; 16]
+    let dec_ovf = vp8_decoder([], 16, 16, 0)
+    for i in 0..11u64 { dec_ovf.token_prob[i] = 1 }
+    vp8_sync_probs64(mut dec_ovf)
+    let st2 = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: -8, eof: false }
+    assert vp8_parse_residuals4(ovf_data, mut dec_ovf, mut st2, 0, 20 | (20 << 16)) == 255
+}
+
+test "L3 VP8 fused MB luma filters match scalar loop" {
+    let stride: u64 = 32
+    let rows: u64 = 24
+    let n = stride * rows
+    let y_at = 4 * stride + 8
+    for seed in [11u32, 57, 139] {
+        for mb_edge in [false, true] {
+            for level in [24i32, 193, 300] {
+                for hlevel in [0i32, 4, 255] {
+                    let fused = l3_smooth_bytes(n, seed)
+                    let ref_buf = l3_smooth_bytes(n, seed)
+                    vp8_filter_mb_y_vert(mut fused.view_of_mut(), y_at, stride, mb_edge, level, 180, hlevel)
+                    vp8_filter_mb_y_horiz(mut fused.view_of_mut(), y_at, stride, mb_edge, level, 180, hlevel)
+                    if mb_edge { vp8_filter246_loop(mut ref_buf.view_of_mut(), 16, level + 4, 180, hlevel, y_at, stride.to_u32(), 1, false, false) }
+                    vp8_filter246_loop(mut ref_buf.view_of_mut(), 16, level, 180, hlevel, y_at + 4, stride.to_u32(), 1, true, false)
+                    vp8_filter246_loop(mut ref_buf.view_of_mut(), 16, level, 180, hlevel, y_at + 8, stride.to_u32(), 1, true, false)
+                    vp8_filter246_loop(mut ref_buf.view_of_mut(), 16, level, 180, hlevel, y_at + 12, stride.to_u32(), 1, true, false)
+                    if mb_edge { vp8_filter246_loop(mut ref_buf.view_of_mut(), 16, level + 4, 180, hlevel, y_at, 1, stride.to_u32(), false, false) }
+                    vp8_filter246_loop(mut ref_buf.view_of_mut(), 16, level, 180, hlevel, y_at + 4 * stride, 1, stride.to_u32(), true, false)
+                    vp8_filter246_loop(mut ref_buf.view_of_mut(), 16, level, 180, hlevel, y_at + 8 * stride, 1, stride.to_u32(), true, false)
+                    vp8_filter246_loop(mut ref_buf.view_of_mut(), 16, level, 180, hlevel, y_at + 12 * stride, 1, stride.to_u32(), true, false)
+                    for i in 0..n { assert fused[i] == ref_buf[i] }
+                }
+            }
+        }
+    }
+}
+
+test "L3 VP8L predictor modes 11 and 12 zero-residual skip matches scalar" {
+    let w: u64 = 37
+    for mode in [11u32, 12] {
+        for seed in [3u32, 42] {
+            let fused = Vec.filled(w * 2, 0u32)
+            let ref_buf = Vec.filled(w * 2, 0u32)
+            let rng: std.rand.Rng = std.rand.seeded(seed.to_u64())
+            for i in 0..w * 2 {
+                let x: u32 = (rng.next() >> 32).to_u32()
+                let v = if i < w {
+                    if (i / 6) % 2 == 0 { 0xff112233u32 } else { x }
+                } else {
+                    if i % 5 == 0 { x } else { 0u32 }
+                }
+                fused[i] = v; ref_buf[i] = v
+            }
+            // Align a 4-lane all-zero residual run (38..42) under flat top neighbors (0..6) with nonzero left seed.
+            fused[w] = 0xff445566u32; ref_buf[w] = 0xff445566u32
+            for z in w + 1..w + 5 { fused[z] = 0u32; ref_buf[z] = 0u32 }
+            webp_predict_span(mut fused.view_of_mut(), w + 1, w * 2, w, mode)
+            for at in w + 1..w * 2 {
+                let p = webp_predict(mode, ref_buf[at - 1], ref_buf[at - w], ref_buf[at - w - 1], ref_buf[at - w + 1])
+                ref_buf[at] = add_bytes(ref_buf[at], p)
+            }
+            for i in 0..w * 2 { assert fused[i] == ref_buf[i] }
+        }
+        // Minimal 5-pixel flat previous row with L != T == TL and 4 zero residuals.
+        let small: Vec<u32> = [
+            0xff112233u32, 0xff112233u32, 0xff112233u32, 0xff112233u32, 0xff112233u32,
+            0xff445566u32, 0u32, 0u32, 0u32, 0u32,
+        ]
+        webp_predict_span(mut small.view_of_mut(), 6, 10, 5, mode)
+        for i in 6..10u64 { assert small[i] == 0xff445566u32 }
+    }
+    // Truncated 8000x4000 VP8 keyframe (10-byte payload, first_partition_len = 0) rejects before allocating RGBA.
+    let bad: [u8; 30] = [
+        'R', 'I', 'F', 'F', 22, 0, 0, 0, 'W', 'E', 'B', 'P',
+        'V', 'P', '8', ' ', 10, 0, 0, 0,
+        0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x1f, 0xa0, 0x0f,
+    ]
+    assert (try image.decode(bad, image.Caps.default())) is .Err(.Malformed)
+}
+
+priv fn l3_make_tf(kind: u32, w: u32, h: u32, seed: u32) -> WebpTransform {
+    if kind == 2 { return WebpTransform { kind: 2, bits: 0, width: w, table: [] } }
+    let bits: u32 = 2
+    let bw = webp_subsample(w, bits)
+    let bh = webp_subsample(h, bits)
+    let n = bw.to_u64() * bh.to_u64()
+    let t = Vec.filled(n, 0u32)
+    let rng: std.rand.Rng = std.rand.seeded(seed.to_u64())
+    for i in 0..n {
+        t[i] = if kind == 0 { rng.below(14u64).to_u32() << 8 } else { (rng.next() & 0x00ff_ffffu64).to_u32() }
+    }
+    WebpTransform { kind, bits, width: w, table: move t }
+}
+
+test "L3 VP8L row-fused transforms to RGBA match sequential path across permutations" {
+    let perms: [[u32; 3]; 6] = [
+        [0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0],
+    ]
+    let dims: [(u32, u32); 3] = [(19, 11), (1, 1), (1, 5)]
+    for d in dims {
+        let (w, h) = d
+        let count = w.to_u64() * h.to_u64()
+        let src = Vec.filled(count, 0u32)
+        let rng: std.rand.Rng = std.rand.seeded((0x1234_5679u32 ^ w ^ (h << 8)).to_u64())
+        for i in 0..count { src[i] = (rng.next() >> 32).to_u32() }
+        for pi in 0..6u64 {
+            let p = perms[pi]
+            let tfs: Vec<WebpTransform> = [
+                l3_make_tf(p[0], w, h, 17 + pi.to_u32()),
+                l3_make_tf(p[1], w, h, 29 + pi.to_u32()),
+                l3_make_tf(p[2], w, h, 43 + pi.to_u32()),
+            ]
+            let fused = Vec.filled(count * 4, 0u8)
+            webp_apply_transforms_to_rgba(w, h, tfs.view_of(), src.view_of(), mut fused.view_of_mut())?
+            let seq = src.clone()
+            let k: u64 = 3
+            while k > 0 {
+                k -= 1
+                seq = webp_apply_transform(l3_make_tf(p[k], w, h, (if k == 0 { 17 } else if k == 1 { 29 } else { 43 }) + pi.to_u32()), move seq, h)?
+            }
+            for i in 0..count {
+                let want = webp_argb_to_rgba(seq[i])
+                assert std.bytes.load_u32_le(fused.view_of(), i * 4) == want
+            }
+        }
+    }
+}
+test "W1 VP8L encode roundtrip and residuals match scalar for widths 0..67" {
+    let empty_img = Image { w: 0, h: 0, pixels: [] }
+    let (ep, eo) = webp_residuals_with_opaque(empty_img)
+    assert ep.len() == 0 && eo
+    let rng: std.rand.Rng = std.rand.seeded(0x9e37_79b9u64)
+    for w in 1..68u32 {
+        let h: u32 = if (w & 1) == 0 { 3 } else { 4 }
+        let n = w.to_u64() * h.to_u64()
+        let opaque_mode = (w % 3) == 0
+        let raw: Vec<u8> = Vec.with_capacity_u8(n * 4)
+        for _ in 0..n {
+            let word: u64 = rng.next()
+            raw.push((word & 255).to_u8())
+            raw.push(((word >> 8) & 255).to_u8())
+            raw.push(((word >> 16) & 255).to_u8())
+            raw.push(if opaque_mode { 255u8 } else { ((word >> 24) & 255).to_u8() })
+        }
+        let img = Image { w, h, pixels: move raw }
+        let (res, is_op) = webp_residuals_with_opaque(img)
+        assert res.len() == n
+        if opaque_mode { assert is_op }
+        let encoded = webp_encode(img)?
+        let decoded = decode(encoded.view_of(), Caps {})?
+        assert decoded.w == w && decoded.h == h && decoded.pixels.len() == n * 4
+        assert decoded.pixels.view_of().eq(img.pixels.view_of())
+        // Verify row 1..h residuals match scalar webp_residual_one
+        let sv = img.pixels.view_of()
+        let stride = w.to_u64() * 4
+        for y in 1..h.to_u64() {
+            for x in 1..w.to_u64() {
+                let at_b = y * stride + x * 4
+                let v = std.bytes.load_u32_le(sv, at_b)
+                let l = std.bytes.load_u32_le(sv, at_b - 4)
+                let t = std.bytes.load_u32_le(sv, at_b - stride)
+                assert res[y * w.to_u64() + x] == webp_residual_one(v, average_bytes(l, t))
+            }
+        }
+    }
+}
+
+test "W1 VP8L subgreen swizzle, copy, and SWAR predictor modes 0..15 for widths 0..67" {
+    let pal = [0u32; 256]
+    for i in 0..256u64 {
+        let v = i.to_u32()
+        pal[i] = (0xffu32 << 24) | ((v * 3 & 255) << 16) | ((v * 7 & 255) << 8) | (v * 11 & 255)
+    }
+    for n in 0..68u64 {
+        let src = l3_pattern(n)
+        let cp = Vec.filled(n, 0u32)
+        webp_copy_u32_row(src.view_of(), mut cp.view_of_mut(), n)
+        for i in 0..n { assert cp[i] == src[i] }
+
+        let sg = Vec.filled(n, 0u32)
+        webp_subtract_green_copy_row(src.view_of(), mut sg.view_of_mut())
+        let sg_ref = src.clone()
+        webp_subtract_green_row(mut sg_ref.view_of_mut())
+        for i in 0..n { assert sg[i] == sg_ref[i] }
+
+        let rgba = Vec.filled(n * 4, 0u8)
+        webp_subgreen_swizzle_row(src.view_of(), mut rgba.view_of_mut())
+        for i in 0..n {
+            assert std.bytes.load_u32_le(rgba.view_of(), i * 4) == webp_argb_to_rgba(sg_ref[i])
+        }
+
+        let exp = src.clone()
+        webp_pal8_expand_inplace(mut exp.view_of_mut(), pal)
+        let prgba = Vec.filled(n * 4, 0u8)
+        webp_pal8_rgba_row(src.view_of(), pal, mut prgba.view_of_mut())
+        for i in 0..n {
+            let want = pal[((src[i] >> 8) & 255).to_u64()]
+            assert exp[i] == want
+            assert std.bytes.load_u32_le(prgba.view_of(), i * 4) == want
+        }
+
+        let ptl = l3_pattern(n)
+        let pt = l3_pattern(n + 2)
+        let ptr = l3_pattern(n + 4)
+        for m in 0..16u32 {
+            let got = src.clone()
+            let left0: u32 = 0xa1b2_c3d4
+            webp_predict_swar_seg(ptl.view_of(), pt.view_of()[1..n + 1], ptr.view_of()[2..n + 2], mut got.view_of_mut(), m, left0)
+            let left = left0
+            for i in 0..n {
+                left = add_bytes(src[i], webp_predict(m, left, pt[i + 1], ptl[i], ptr[i + 2]))
+                assert got[i] == left
+            }
+        }
+    }
+}
+
+test "W1 VP8L color index 1/2/4/8-bit and single-transform paths for widths 0..67" {
+    let counts = [2u64, 4, 16, 200]
+    for tc in counts {
+        let tbl: Vec<u32> = Vec.filled(tc, 0u32)
+        for i in 0..tc {
+            tbl[i] = 0xff00_0000u32 | (((i * 19) & 255).to_u32() << 16) | (((i * 37) & 255).to_u32() << 8) | ((i * 53) & 255).to_u32()
+        }
+        let wb = webp_palette_width_bits(tc)
+        for w in 1..68u32 {
+            let h: u32 = 2
+            let pw = webp_subsample(w, wb).to_u64()
+            let src = l3_pattern(pw * h.to_u64())
+            let dst = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+            webp_color_index_to_rgba(w, h, tbl.view_of(), src.view_of(), 0, 0, w.to_u64() * 4, mut dst.view_of_mut())?
+            let seq = webp_apply_color_index(w, h, tbl.view_of(), src.clone())?
+            assert seq.len() == w.to_u64() * h.to_u64()
+            for i in 0..seq.len() {
+                assert std.bytes.load_u32_le(dst.view_of(), i * 4) == webp_argb_to_rgba(seq[i])
+            }
+        }
+    }
+    // Single subtract-green and single color transform through webp_apply_transforms_to_rgba
+    for w in 0..68u32 {
+        let h: u32 = 2
+        let n = w.to_u64() * h.to_u64()
+        let src = l3_pattern(n)
+        let sg_tfs: Vec<WebpTransform> = [WebpTransform { kind: 2, bits: 0, width: w, table: [] }]
+        let out = Vec.filled(n * 4, 0u8)
+        webp_apply_transforms_to_rgba(w, h, sg_tfs.view_of(), src.view_of(), mut out.view_of_mut())?
+        let ref_v = src.clone()
+        webp_subtract_green_row(mut ref_v.view_of_mut())
+        for i in 0..n { assert std.bytes.load_u32_le(out.view_of(), i * 4) == webp_argb_to_rgba(ref_v[i]) }
+        if w > 0 {
+            let ct = l3_make_tf(1, w, h, 77)
+            let ct_tfs: Vec<WebpTransform> = [ct]
+            webp_apply_transforms_to_rgba(w, h, ct_tfs.view_of(), src.view_of(), mut out.view_of_mut())?
+            let ct_ref = webp_apply_transform(l3_make_tf(1, w, h, 77), src.clone(), h)?
+            for i in 0..n { assert std.bytes.load_u32_le(out.view_of(), i * 4) == webp_argb_to_rgba(ct_ref[i]) }
+        }
+    }
+}
+
+test "W1 VP8 YUV i16x16 vpmulhuw matches scalar vp8_write_rgba_slice across corners and PRNG" {
+    let corners: [u8; 6] = [0, 1, 16, 128, 235, 255]
+    let y_arr = [0u8; 16]
+    let u_arr = [0i16; 16]
+    let v_arr = [0i16; 16]
+    let a_arr = [0i16; 16]
+    let got = [0u8; 64]
+    let want = [0u8; 64]
+    let idx: u64 = 0
+    for yi in corners {
+        for ui in corners {
+            for vi in corners {
+                let ai = ((yi.to_u32() + ui.to_u32() * 3 + vi.to_u32() * 7) & 255).to_u8()
+                y_arr[idx] = yi
+                u_arr[idx] = ui.to_i16()
+                v_arr[idx] = vi.to_i16()
+                a_arr[idx] = (ai.to_u16() << 8).to_i16()
+                vp8_write_rgba_slice(yi, ui, vi, ai, mut want, idx * 4)
+                idx += 1
+                if idx == 16 {
+                    vp8_emit16_i16(std.simd.u8x16.from_array(y_arr), std.simd.i16x16.from_array(u_arr), std.simd.i16x16.from_array(v_arr), std.simd.i16x16.from_array(a_arr), mut got, 0)
+                    for k in 0..64u64 { assert got[k] == want[k] }
+                    idx = 0
+                }
+            }
+        }
+    }
+    let rng: std.rand.Rng = std.rand.seeded(0x51f1_5e7du64)
+    for _ in 0..64u32 {
+        for k in 0..16u64 {
+            let word: u64 = rng.next()
+            let yi = (word & 255).to_u8()
+            let ui = ((word >> 8) & 255).to_u8()
+            let vi = ((word >> 16) & 255).to_u8()
+            let ai = ((word >> 24) & 255).to_u8()
+            y_arr[k] = yi; u_arr[k] = ui.to_i16(); v_arr[k] = vi.to_i16()
+            a_arr[k] = (ai.to_u16() << 8).to_i16()
+            vp8_write_rgba_slice(yi, ui, vi, ai, mut want, k * 4)
+        }
+        vp8_emit16_i16(std.simd.u8x16.from_array(y_arr), std.simd.i16x16.from_array(u_arr), std.simd.i16x16.from_array(v_arr), std.simd.i16x16.from_array(a_arr), mut got, 0)
+        for k in 0..64u64 { assert got[k] == want[k] }
+    }
+}
+
+test "W1 VP8 alpha filter matches scalar across filters 0..3 and widths 0..67" {
+    for f in 0..4u32 {
+        for w in 0..68u32 {
+            let h: u32 = 5
+            let n = w.to_u64() * h.to_u64()
+            let buf: Vec<u8> = std.rand.stream_bytes(((f + 1) * 977 + w * 31).to_u64(), n)
+            let ref_buf: Vec<u8> = buf.clone()
+            vp8_alpha_filter(w, h, f, mut buf)
+            for y in 0..h {
+                for x in 0..w {
+                    let at = (y * w + x).to_u64()
+                    let left = if x > 0 { ref_buf[at - 1].to_i32() } else if y > 0 && f == 1 { ref_buf[at - w.to_u64()].to_i32() } else { 0 }
+                    let top = if y > 0 { ref_buf[at - w.to_u64()].to_i32() } else { 0 }
+                    let tl = if x > 0 && y > 0 { ref_buf[at - w.to_u64() - 1].to_i32() } else { 0 }
+                    let delta = if f == 1 { left } else if f == 2 { if y == 0 { left } else { top } } else if f == 3 { vp8_clip(left + top - tl).to_i32() } else { 0 }
+                    ref_buf[at] = ((ref_buf[at].to_i32() + delta) & 255).to_u8()
+                    assert buf[at] == ref_buf[at]
+                }
+            }
+        }
+    }
+}
+
+test "W1 VP8 simple loop filter SIMD matches scalar vp8_filter2 across levels" {
+    let levels = [-10i32, 0, 1, 20, 127, 254, 255, 400, 636, 637, 10000]
+    let stride: u64 = 48
+    let rows: u64 = 24
+    for lv in levels {
+        let a: Vec<u8> = std.rand.stream_bytes((0x1357_2468u32 ^ lv.to_u32()).to_u64(), stride * rows)
+        let b: Vec<u8> = a.clone()
+        let at_h = 8 * stride + 8
+        vp8_simple_h16(mut a.view_of_mut(), at_h, stride, lv)
+        if lv >= 0 { vp8_filter2(mut b.view_of_mut(), 16, lv, at_h, 1, stride.to_u32()) }
+        for i in 0..(stride * rows) { assert a[i] == b[i] }
+
+        let at_v = 4 * stride + 16
+        vp8_simple_v16(mut a.view_of_mut(), at_v, stride, lv)
+        if lv >= 0 { vp8_filter2(mut b.view_of_mut(), 16, lv, at_v, stride.to_u32(), 1) }
+        for i in 0..(stride * rows) { assert a[i] == b[i] }
+    }
+    let dec_a = vp8_test_filter_dec(33, 25)
+    let dec_b = vp8_test_filter_dec(33, 25)
+    let dec_c = vp8_test_filter_dec(33, 25)
+    vp8_simple_filter(mut dec_a)
+    for mby in 0..dec_b.mbh { vp8_simple_filter_row(mut dec_b, mby) }
+    for mby in 0..dec_c.mbh {
+        for mbx in 0..dec_c.mbw {
+            let param = dec_c.per_mb_filter[mby.to_u64() * dec_c.mbw.to_u64() + mbx.to_u64()]
+            if param.level == 0 { continue }
+            let level = param.level.to_i32()
+            let ys = dec_c.y_stride
+            let at = (mby * ys + mbx).to_u64() * 16
+            if mbx > 0 { vp8_filter2(mut dec_c.y.view_of_mut(), 16, level + 4, at, ys, 1) }
+            if param.inner {
+                vp8_filter2(mut dec_c.y.view_of_mut(), 16, level, at + 4, ys, 1)
+                vp8_filter2(mut dec_c.y.view_of_mut(), 16, level, at + 8, ys, 1)
+                vp8_filter2(mut dec_c.y.view_of_mut(), 16, level, at + 12, ys, 1)
+            }
+            if mby > 0 { vp8_filter2(mut dec_c.y.view_of_mut(), 16, level + 4, at, 1, ys) }
+            if param.inner {
+                vp8_filter2(mut dec_c.y.view_of_mut(), 16, level, at + 4 * ys.to_u64(), 1, ys)
+                vp8_filter2(mut dec_c.y.view_of_mut(), 16, level, at + 8 * ys.to_u64(), 1, ys)
+                vp8_filter2(mut dec_c.y.view_of_mut(), 16, level, at + 12 * ys.to_u64(), 1, ys)
+            }
+        }
+    }
+    assert dec_a.y.view_of().eq(dec_c.y.view_of())
+    assert dec_b.y.view_of().eq(dec_c.y.view_of())
+}
+
+test "W1 VP8 fast boolean reader branchless matches reference vp8_partition" {
+    let data: Vec<u8> = std.rand.stream_bytes(0xdead_beefu64, 64)
+    let p_ref = vp8_partition(data.view_of())
+    let p_fast = vp8_partition_to_fast(p_ref)
+    let p_nr = vp8_partition_to_fast(p_ref)
+    for prob in 1..256u32 {
+        let r0 = vp8_read_bit(mut p_ref, prob)
+        let r1 = vp8_fast_read_branchless(data.view_of(), mut p_fast, prob)
+        let r2 = vp8_fast_read(data.view_of(), mut p_nr, prob)
+        assert r0 == r1 && r0 == r2
+        let h0 = vp8_read_bit(mut p_ref, 128)
+        let h1 = vp8_fast_read_half(data.view_of(), mut p_fast)
+        let h2 = vp8_fast_read_half(data.view_of(), mut p_nr)
+        assert h0 == h1 && h0 == h2
+    }
+    // Truncated / empty input
+    let empty: [u8] = []
+    let es = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: -8, eof: false }
+    assert vp8_fast_read_branchless(empty, mut es, 128) == 0
+    assert vp8_fast_read(empty, mut es, 128) == 0
+    let _ = vp8_fast_read_bl(mut es, 128)
+    let _ = vp8_fast_read_half_bl(mut es)
+}
+
+test "W1 direct-call overflow, empty-input, and bounds guards on all new helpers" {
+    let max_u64: u64 = 0xffff_ffff_ffff_ffffu64
+    let hi_u64: u64 = 0x8000_0000_0000_0000u64
+    let eb: Vec<u8> = []
+    let eu: Vec<u32> = []
+    let eu16: Vec<u16> = []
+    let small_u = [0u32; 4]
+    let small_b = [0u8; 4]
+    let pal = [0u32; 256]
+
+    // VP8 simple filter guards
+    vp8_simple_h16(mut eb.view_of_mut(), 0, 0, 10)
+    vp8_simple_h16(mut eb.view_of_mut(), max_u64, max_u64, 10)
+    vp8_simple_h16(mut small_b, 0, 16, 10)
+    vp8_simple_v16(mut eb.view_of_mut(), 0, 0, 10)
+    vp8_simple_v16(mut eb.view_of_mut(), max_u64, max_u64, 10)
+    vp8_simple_v16(mut small_b, 1, 1, 10)
+    let dec = vp8_test_filter_dec(16, 16)
+    vp8_simple_filter_row(mut dec, 999)
+
+    // VP8 YUV & alpha guards
+    vp8_fancy_pair_alpha_vec([], [], [], [], [], [], [], [], [], [], mut eb.view_of_mut(), 0, 0, 0)
+    vp8_fancy_pair_alpha_vec([], [], [], [], [], [], [], [], [], [], mut small_b, max_u64, max_u64, max_u64)
+    vp8_alpha_horiz_row(mut eb.view_of_mut(), 0)
+    vp8_alpha_add_rows(mut eb.view_of_mut(), 0, 0)
+    vp8_alpha_add_rows(mut small_b, hi_u64, hi_u64)
+    vp8_alpha_grad_rows(mut eb.view_of_mut(), 0, 0)
+    vp8_alpha_grad_rows(mut small_b, hi_u64, hi_u64)
+    vp8_alpha_filter(0, 0, 1, mut eb)
+    vp8_alpha_filter(65535, 65535, 2, mut eb)
+    let _ = vp8_mulhi_u8_i16x16(std.simd.i16x16.splat(255i16), 33050u16)
+    let _ = vp8_clamp_u8_i16x16(std.simd.i16x16.splat(-10i16))
+    let _ = vp8_vpre16_i16(std.simd.i16x16.splat(0i16))
+    let _ = vp8_vblend16_i16(std.simd.i16x16.splat(0i16), std.simd.i16x16.splat(0i16))
+    let _ = vp8_alpha_prefix16(std.simd.u8x16.splat(1u8), std.simd.u8x16.splat(0u8))
+
+    // VP8L transform guards
+    webp_copy_u32_row([], mut eu.view_of_mut(), max_u64)
+    webp_copy_u32_row(small_u, mut eu.view_of_mut(), 4)
+    webp_subgreen_swizzle_row([], mut eb.view_of_mut())
+    webp_subgreen_swizzle_row(small_u, mut small_b)
+    webp_subtract_green_copy_row([], mut eu.view_of_mut())
+    webp_subtract_green_copy_row(small_u, mut eu.view_of_mut())
+    webp_predict_swar_seg([], [], [], mut eu.view_of_mut(), 7, 0)
+    webp_predict_swar_seg([], [], [], mut small_u, 7, 0)
+    webp_pal8_expand_inplace(mut eu.view_of_mut(), pal)
+    webp_pal8_rgba_row([], pal, mut eb.view_of_mut())
+    webp_pal8_rgba_row(small_u, pal, mut small_b)
+    let _ = webp_u16x4_to_u32(webp_u32_to_u16x4(0x1234_5678u32))
+
+    // VP8L encode residual guard
+    let av0 = std.simd.u8x32.splat(0xffu8)
+    let (_, d0) = webp_residual_row_vec([], 0, 0, mut eu.view_of_mut(), 0, 0, av0)
+    assert d0 == 0
+    let (_, d1) = webp_residual_row_vec(small_b, 0, 2, mut small_u, 0, 8, av0)
+    assert d1 == 0
+    let (_, d2) = webp_residual_row_vec(small_b, max_u64, max_u64, mut small_u, max_u64, max_u64, av0)
+    assert d2 == 0
+
+    // VP8L fast decoder & wide_pair guards
+    let combo = WebpCombo {}
+    let init = WebpAlphaState { byte: 0, acc: 0, fill: 0, index: 0 }
+    let bad_fill = WebpAlphaState { byte: 0, acc: 0, fill: 64, index: 0 }
+    let s1 = webp_fast_alpha_pair12([], combo, [], [], mut small_u, [], init)
+    assert s1.index == 0
+    let s2 = webp_fast_alpha_var11([], [], [], [], [], mut small_u, [0u8; 7], bad_fill)
+    assert s2.index == 0
+    let (s3, lc3, e3) = webp_fast_single_channel(0, 0, max_u64, [], [], [], 0, mut eu.view_of_mut(), 32, 0, mut small_u, [], init)
+    assert s3.index == 0 && lc3 == 0 && e3 == 0
+    let (s4, lc4, e4) = webp_fast_direct_rgb_lz(0, 0, 10, eu16.view_of(), [], [], [], 0, 0, 0, 0, mut eu.view_of_mut(), 32, 0, mut small_u, [], init)
+    assert s4.index == 0 && lc4 == 0 && e4 == 0
+
+    // Crafted dc >= 40 returns malformed err == 1, and out-of-bounds subtable in webp_lookup_safe returns 0
+    let g256 = Vec.filled(256, (256u32 << 8) | 1u32)
+    let d256 = Vec.filled(256, (40u32 << 8) | 1u32)
+    let px8 = Vec.filled(8, 0u32)
+    let bytes16 = [0u8; 16]
+    let (_, _, err_dc) = webp_fast_single_channel(0xff00_0000u32, 4, 8, g256.view_of(), d256.view_of(), [], 0, mut eu.view_of_mut(), 32, 0, mut px8.view_of_mut(), bytes16, init)
+    assert err_dc == 1
+    let bad_root = Vec.filled(256, (9999u32 << 8) | 0x84u32)
+    assert webp_lookup_safe(bad_root.view_of(), [], 0) == 0
+    assert webp_lookup_safe([], [], 0) == 0
+    let (wp0, wo0) = webp_build_wide_pairs(0, [], [], [], [])
+    assert wp0.len() == 0 && wo0.len() == 0
+    let (wp5, wo5) = webp_build_wide_pairs(5, [], [], [], [])
+    assert wp5.len() == 0 && wo5.len() == 0
+    let (wpm, wom) = webp_build_wide_pairs(max_u64, [], [], [], [])
+    assert wpm.len() == 0 && wom.len() == 0
+    let r1280 = Vec.filled(1280, (9999u32 << 8) | 0x84u32)
+    let simp5 = [0u32, 0, 0, 256, 0]
+    let c1 = [WebpCombo { mode: 3 }]
+    let (wp1, wo1) = webp_build_wide_pairs(1, r1280.view_of(), [], simp5, c1)
+    assert wp1.len() == 4096 && wo1.len() == 1 && wo1[0] == 1
+}
+
+test "W1 malformed and truncated WebP inputs fail cleanly without trapping" {
+    let raw = Vec.filled(16 * 16 * 4, 0x55u8)
+    let valid = webp_encode(Image { w: 16, h: 16, pixels: move raw })?
+    for cut in 0..valid.len() {
+        let res: Result<Image, Error> = try { .Ok(decode(valid.view_of()[0..cut], Caps {})?) } catch { err => .Err(err) }
+        assert res is .Err(_)
+    }
+    let bad_hdrs: [Vec<u8>; 4] = [
+        [],
+        [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50],
+        [0x52, 0x49, 0x46, 0x46, 12, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c, 0, 0, 0, 0],
+        [0x52, 0x49, 0x46, 0x46, 12, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20, 0, 0, 0, 0],
+    ]
+    for h in bad_hdrs {
+        let res: Result<Image, Error> = try { .Ok(decode(h.view_of(), Caps {})?) } catch { err => .Err(err) }
+        assert res is .Err(_)
+    }
+}
+
+test "W1 webp_fast_alpha_var11 refills at fill == 55 for 56-bit (11,15,15,15) literal" {
+    let wide: Vec<u32> = Vec.filled(4096, 0u32)
+    let red_root: Vec<u32> = Vec.filled(256, 0u32)
+    let blue_root: Vec<u32> = Vec.filled(256, 0u32)
+    let alpha_root: Vec<u32> = Vec.filled(256, 0u32)
+    let sub_pool: Vec<u32> = Vec.filled(384, 0u32)
+
+    // Pixel 2: fast 4-bit G+R and 4-bit B+A entries (filled across upper 7 bits).
+    let g2_code: u64 = 0x5
+    let ba2_code: u64 = 0xa
+    for hi in 0..128u64 {
+        wide[(hi << 4) | g2_code] = (0x12u32 << 8) | (0x34u32 << 16) | 4u32
+        wide[2048 + ((hi << 4) | ba2_code)] = (0x78u32 << 24) | (0x56u32 << 8) | 4u32
+    }
+
+    // Pixel 1: 11-bit green-only fallback + 15-bit R, B, A subtable codes (56 bits total).
+    let g_code: u64 = 0x2a7 // low 4 bits 0x7 != g2_code
+    wide[g_code] = 0x40u32 | (0x3cu32 << 8) | 11u32
+
+    let r_lo: u64 = 0x19
+    let r_hi: u64 = 0x4d
+    let r_code: u64 = (r_hi << 8) | r_lo
+    red_root[r_lo] = 0x80u32 | 7u32
+    sub_pool[r_hi] = (0x5au32 << 8) | 15u32
+
+    let b_lo: u64 = 0x63 // low 4 bits 0x3 != ba2_code, so wide[2048 + (b_code & 2047)] == 0
+    let b_hi: u64 = 0x35
+    let b_code: u64 = (b_hi << 8) | b_lo
+    blue_root[b_lo] = (128u32 << 8) | 0x80u32 | 7u32
+    sub_pool[128 + b_hi] = (0x7eu32 << 8) | 15u32
+
+    let a_lo: u64 = 0x91
+    let a_hi0: u64 = 0x26
+    let a_hi1: u64 = 0x66 // differs only in bit 6 (bit 14 of the 15-bit alpha code)
+    alpha_root[a_lo] = (256u32 << 8) | 0x80u32 | 7u32
+    sub_pool[256 + a_hi0] = (0x11u32 << 8) | 15u32
+    sub_pool[256 + a_hi1] = (0xa9u32 << 8) | 15u32
+
+    let mask55: u64 = (1u64 << 55) - 1
+    let a_code1: u64 = (a_hi1 << 8) | a_lo
+    let init_acc: u64 = (g_code | (r_code << 11) | (b_code << 26) | (a_code1 << 41)) & mask55
+    let want_px2: u32 = 0x7834_1256u32
+
+    // Bit 55 (alpha bit 14) sits in data[0] bit 0; pixel 2 follows immediately in bits 56..=63.
+    let tail_lo: u8 = ((g2_code.to_u8()) << 1) | ((ba2_code.to_u8() & 7) << 5)
+    let tail_hi: u8 = (ba2_code >> 3).to_u8()
+
+    for bit14 in 0..2u8 {
+        let data = [0u8; 16]
+        data[0] = bit14 | tail_lo
+        data[1] = tail_hi
+        let px = [0u32; 2]
+        let init = WebpAlphaState { byte: 0, acc: init_acc, fill: 55, index: 0 }
+        let st = webp_fast_alpha_var11(
+            wide.view_of(), red_root.view_of(), blue_root.view_of(), alpha_root.view_of(),
+            sub_pool.view_of(), mut px, data, init,
+        )
+        let want_alpha: u32 = if bit14 == 1 { 0xa9u32 } else { 0x11u32 }
+        let want_px1: u32 = (want_alpha << 24) | 0x005a_3c7eu32
+        assert st.index == 2
+        assert st.fill <= 63 && st.fill == 55
+        assert st.byte == 8
+        assert px[0] == want_px1
+        assert px[1] == want_px2
+    }
+
+    // Near EOF with fill == 55 and byte > safe: must break cleanly without underflow wrap.
+    let short = [0u8; 8]
+    let px_eof = [0u32; 2]
+    let st_eof = webp_fast_alpha_var11(
+        wide.view_of(), red_root.view_of(), blue_root.view_of(), alpha_root.view_of(),
+        sub_pool.view_of(), mut px_eof, short,
+        WebpAlphaState { byte: 1, acc: init_acc, fill: 55, index: 0 },
+    )
+    assert st_eof.index == 0 && st_eof.fill == 55
+}
+
+test "W2 VP8 fast reader, residual, strip, filter, and palette helper direct-call safety" {
+    let empty: [u8] = []
+    let empty32: [u32] = []
+    let empty_mut: Vec<u8> = []
+    let pair4 = [0u64; 256]
+    let pair2 = [0u64; 16]
+    let pair1 = [0u64; 4]
+    let pal = [0xff112233u32; 256]
+
+    // vp8_fast_refill_cold / read / bl / half_bl / branchless
+    let (rp, rv, rb) = vp8_fast_refill_cold(empty, 0, 0, -8)
+    assert rp == 0 && rv == 0 && rb == -8
+    let short4: [u8; 4] = [0x12, 0x34, 0x56, 0x78]
+    let (rp2, rv2, rb2) = vp8_fast_refill_cold(short4, 0, 0, -8)
+    assert rp2 == 4 && rv2 == 0x12345678u64 && rb2 == 24
+    let (rp3, _, _) = vp8_fast_refill_cold(short4, 99, 0, -8)
+    assert rp3 == 99
+    let buf16 = [0xa5u8; 16]
+    let (rp4, _, rb4) = vp8_fast_refill_cold(buf16, 0, 0, -1)
+    assert rp4 == 7 && rb4 == 55
+    let st0 = Vp8Fast { pos: 0, value: 0, range_m1: 127, bits: 0, eof: false }
+    assert vp8_fast_read(empty, mut st0, 128) == 0
+    assert vp8_fast_read_bl(mut st0, 128) == 0
+    assert vp8_fast_read_half_bl(mut st0) == 0
+    assert vp8_fast_read_branchless(empty, mut st0, 128) == 0
+
+    // vp8_read_cat3456
+    let (cv, _, _, _, _, ceof) = vp8_read_cat3456(empty, 0x808080, 0, 0, 127, -1)
+    assert cv >= 11 && ceof == 1
+    let ones16 = [0xffu8; 16]
+    let (cv2, _, _, _, _, _) = vp8_read_cat3456(ones16, 0x010101, 0, 0xff, 254, 0)
+    assert cv2 >= 67
+    let zeros16 = [0x00u8; 16]
+    let (cv3, _, _, _, _, _) = vp8_read_cat3456(zeros16, 0xffffff, 0, 0, 254, 0)
+    assert cv3 == 11
+
+    // vp8_parse_residuals4_nz_body / tail
+    let dec = vp8_decoder([], 16, 16, 0)
+    vp8_sync_probs64(mut dec)
+    let st1 = Vp8Fast { pos: 0, value: 0xff, range_m1: 254, bits: 0, eof: false }
+    assert vp8_parse_residuals4_nz_body(empty, mut dec, mut st1, 385 << 8, 1) == 255
+    assert vp8_parse_residuals4_nz_tail(empty, mut dec, mut st1, 385 << 8, 1, 1 << 16) == 255
+    assert vp8_parse_residuals4_nz_tail(empty, mut dec, mut st1, 0, 1, 68) == 255
+    let st_short = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: 0, eof: false }
+    assert vp8_parse_residuals4_nz_body(short4, mut dec, mut st_short, 0, 10) <= 16
+    // Quant > 3276 overflow path returns 255
+    let st_ov = Vp8Fast { pos: 0, value: 0xff, range_m1: 254, bits: 0, eof: false }
+    assert vp8_parse_residuals4_nz_body(ones16, mut dec, mut st_ov, 0, 40000 | (40000 << 16)) == 255
+    // ctx > 2 clamping in tail
+    let st_ctx = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: 0, eof: false }
+    assert vp8_parse_residuals4_nz_tail(zeros16, mut dec, mut st_ctx, 3 << 5, 10, (3 << 8) | (1 << 16)) <= 16
+
+    // vp8_reconstruct_mb_body with empty up_mb or out-of-range segment fails Malformed
+    let st_mb = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: 0, eof: false }
+    let fp_mb = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: 0, eof: false }
+    assert (try vp8_reconstruct_mb_body(zeros16, mut st_mb, zeros16, mut fp_mb, 0, 0, mut dec)) is .Err(.Malformed)
+    let dec_seg = vp8_decoder([], 16, 16, 0)
+    dec_seg.up_mb = Vec.filled(1, Vp8Mb { pred: [0u8; 4], nz_mask: 0, nz_y16: 0 })
+    dec_seg.segment = 4
+    let st_seg = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: 0, eof: false }
+    let fp_seg = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: 0, eof: false }
+    assert (try vp8_reconstruct_mb_body(zeros16, mut st_seg, zeros16, mut fp_seg, 0, 0, mut dec_seg)) is .Err(.Malformed)
+    // vp8_reconstruct_mb_body rejects nz_y16 > 1 on the Y16 path (64 | 256 = 320) and accepts (1, 1)
+    for bad_nz in [(255u8, 1u8), (2u8, 0u8), (0u8, 2u8)] {
+        let dec_nz = vp8_decoder([], 16, 16, 0)
+        dec_nz.use_skip_prob = false
+        dec_nz.segment = 0
+        dec_nz.left_mb.nz_y16 = bad_nz.0
+        dec_nz.up_mb = Vec.filled(1, Vp8Mb { pred: [0u8; 4], nz_mask: 0, nz_y16: bad_nz.1 })
+        let st_nz = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: 0, eof: false }
+        let fp_nz = Vp8Fast { pos: 0, value: 200, range_m1: 254, bits: 0, eof: false }
+        assert (try vp8_reconstruct_mb_body(zeros16, mut st_nz, zeros16, mut fp_nz, 0, 0, mut dec_nz)) is .Err(.Malformed)
+        assert dec_nz.use_pred_y16
+    }
+    let dec_ok = vp8_decoder([], 16, 16, 0)
+    dec_ok.use_skip_prob = false
+    dec_ok.segment = 0
+    dec_ok.left_mb.nz_y16 = 1
+    dec_ok.up_mb = Vec.filled(1, Vp8Mb { pred: [0u8; 4], nz_mask: 0, nz_y16: 1 })
+    let st_nz_ok = Vp8Fast { pos: 0, value: 0, range_m1: 254, bits: 0, eof: false }
+    let fp_nz_ok = Vp8Fast { pos: 0, value: 200, range_m1: 254, bits: 0, eof: false }
+    assert (try vp8_reconstruct_mb_body(zeros16, mut st_nz_ok, zeros16, mut fp_nz_ok, 0, 0, mut dec_ok)) is .Ok(_)
+    assert dec_ok.use_pred_y16
+
+    // vp8_filter_core16_std parity vs vp8_filter_core16 at level=0/254/255
+    for four in [false, true] {
+        for lv in [0u8, 254u8, 255u8] {
+            for pair in [(0u8, 200u8), (100u8, 200u8), (100u8, 201u8), (100u8, 202u8), (100u8, 203u8)] {
+                let lo = std.simd.u8x16.splat(pair.0)
+                let hi = std.simd.u8x16.splat(pair.1)
+                let cs = [lo, lo, lo, lo, hi, hi, hi, hi]
+                let cr = [lo, lo, lo, lo, hi, hi, hi, hi]
+                let ms = vp8_filter_core16_std(mut cs, lv, 255, 0, four)
+                let mr = vp8_filter_core16(mut cr, lv.to_i32(), 255, 0, four, false, 0xffff)
+                assert ms == mr
+                for k in 0..8u64 {
+                    let a = cs[k].to_array(); let b = cr[k].to_array()
+                    for lane in 0..16u64 { assert a[lane] == b[lane] }
+                }
+            }
+        }
+    }
+    let small_y: Vec<u8> = Vec.filled(8, 0x5au8)
+    let empty_cb: Vec<u8> = []
+    let empty_cr: Vec<u8> = []
+    let empty_cbv = empty_cb.view_of_mut()
+    let empty_crv = empty_cr.view_of_mut()
+    for mb_edge in [false, true] {
+        vp8_simple_mb_y_vert(mut empty_mut.view_of_mut(), 0, 16, mb_edge, 20)
+        vp8_simple_mb_y_vert(mut small_y.view_of_mut(), 2, 16, mb_edge, 20)
+        vp8_simple_mb_y_vert(mut small_y.view_of_mut(), 0, std.u64.MAX, mb_edge, 20)
+        vp8_simple_mb_y_vert(mut small_y.view_of_mut(), 0, 16, mb_edge, -1)
+        vp8_simple_mb_y_vert(mut small_y.view_of_mut(), 0, 16, mb_edge, std.i32.MAX)
+        vp8_simple_mb_y_horiz(mut empty_mut.view_of_mut(), 0, 16, mb_edge, 20)
+        vp8_simple_mb_y_horiz(mut small_y.view_of_mut(), std.u64.MAX, 16, mb_edge, 20)
+        vp8_simple_mb_y_horiz(mut small_y.view_of_mut(), 0, 16, mb_edge, std.i32.MAX)
+        vp8_filter_mb_uv_vert_s(mut empty_cbv, mut empty_crv, 0, 8, mb_edge, 20, 10, 1)
+        vp8_filter_mb_uv_vert_s(mut empty_cbv, mut empty_crv, 2, 8, mb_edge, 300, 10, -1)
+        vp8_filter_mb_uv_vert_s(mut empty_cbv, mut empty_crv, 4, std.u64.MAX, mb_edge, 20, 10, 1)
+    }
+    for i in 0..small_y.len() { assert small_y[i] == 0x5au8 }
+    // Stride-wrap guard cases (7 * s === 1 or 5 mod 2^64) in uv_vert / uv_v / uv_h with level=300 and i32.MAX
+    let guard_cb: Vec<u8> = Vec.filled(16, 0x5a)
+    let guard_cr: Vec<u8> = Vec.filled(16, 0x5a)
+    let guard_cbv = guard_cb.view_of_mut()
+    let guard_crv = guard_cr.view_of_mut()
+    for bad_s in [0x6db6_db6d_b6db_6db7u64, 0x2492_4924_9249_2493u64, std.u64.MAX] {
+        for mb_edge in [false, true] {
+            for lv in [20i32, 300i32, std.i32.MAX] {
+                vp8_filter_mb_uv_vert_s(mut guard_cbv, mut guard_crv, 0, bad_s, mb_edge, lv, 10, 1)
+                vp8_filter_mb_uv_vert_s(mut guard_cbv, mut guard_crv, 4, bad_s, mb_edge, lv, 10, 1)
+            }
+        }
+        vp8_filter_uv_v_s(mut guard_cbv, mut guard_crv, 300, 10, 1, 4, bad_s, false)
+        vp8_filter_uv_h_s(mut guard_cbv, mut guard_crv, 300, 10, 1, 0, bad_s, false)
+    }
+    for i in 0..guard_cb.len() { assert guard_cb[i] == 0x5a }
+    for i in 0..guard_cr.len() { assert guard_cr[i] == 0x5a }
+    dec.y_stride = 16; dec.c_stride = 8; dec.mbw = 1; dec.mbh = 1
+    vp8_simple_filter_strip(mut dec, 0, 0, true)
+    vp8_normal_filter_strip(mut dec, 0, 0, 0, true)
+    dec.mbw = 4; dec.y_stride = 16
+    dec.y = Vec.filled(256, 0x5au8); dec.cb = Vec.filled(64, 0x5au8); dec.cr = Vec.filled(64, 0x5au8)
+    dec.per_mb_filter = Vec.filled(4, Vp8FilterParam { level: 20, ilevel: 10, hlevel: 1, inner: true })
+    vp8_simple_filter_strip(mut dec, 0, 0, false)
+    vp8_normal_filter_strip(mut dec, 0, 0, 0, false)
+    for i in 0..dec.y.len() { assert dec.y[i] == 0x5au8 }
+    for i in 0..dec.cb.len() { assert dec.cb[i] == 0x5au8 && dec.cr[i] == 0x5au8 }
+
+    // vp8_prepare_ybr_left / top (no partial mutation on rejection) / vp8_store_macroblock_at
+    vp8_prepare_ybr_left(0, mut dec.ybr)
+    vp8_prepare_ybr_left(1, mut dec.ybr)
+    vp8_prepare_ybr_top(0, false, empty, empty, empty, mut dec)
+    let ty16 = [120u8; 16]; let tc8 = [128u8; 8]
+    dec.mbw = 2
+    for i in 0..dec.ybr.len() { dec.ybr[i] = 0x5au8 }
+    vp8_prepare_ybr_top(0, true, empty, empty, empty, mut dec)
+    vp8_prepare_ybr_top(std.u32.MAX, true, ty16, tc8, tc8, mut dec)
+    for i in 0..dec.ybr.len() { assert dec.ybr[i] == 0x5au8 }
+    vp8_prepare_ybr_top(0, true, ty16, tc8, tc8, mut dec)
+    dec.y = []; dec.cb = []; dec.cr = []
+    vp8_store_macroblock_at(0, 0, mut dec)
+    vp8_store_macroblock_at(std.u64.MAX, std.u64.MAX, mut dec)
+    dec.y_stride = std.u32.MAX; dec.y = Vec.filled(32, 0x5au8)
+    vp8_store_macroblock_at(0, 0, mut dec)
+    for i in 0..dec.y.len() { assert dec.y[i] == 0x5au8 }
+
+    // vp8_fancy_row_dst_at / vp8_fancy_rows_strip (including u32.MAX boundary)
+    dec.y_stride = 16; dec.c_stride = 8; dec.width = 16; dec.height = 16
+    dec.y = Vec.filled(256, 128u8); dec.cb = Vec.filled(72, 128u8); dec.cr = Vec.filled(72, 128u8)
+    let dst64: Vec<u8> = Vec.filled(64, 0x5au8)
+    vp8_fancy_row_dst_at(dec, 0, 0, 0, 0, 0, 0, 0, empty, mut empty_mut.view_of_mut())
+    vp8_fancy_row_dst_at(dec, 16, 0, 0, 0, 0, 0, 16, empty, mut dst64.view_of_mut())
+    vp8_fancy_row_dst_at(dec, 0, 99, 0, 0, 0, 0, 16, empty, mut dst64.view_of_mut())
+    vp8_fancy_row_dst_at(dec, 0, 0, 0, 99, std.u32.MAX, std.u32.MAX, 16, empty, mut dst64.view_of_mut())
+    vp8_fancy_rows_strip(dec, 4, 2, 0, 0, 0, 0, 0, 0, 16, empty, mut dst64.view_of_mut())
+    vp8_fancy_rows_strip(dec, 0, 4, 2, 0, 0, 0, 0, 0, 16, empty, mut dst64.view_of_mut())
+    vp8_fancy_rows_strip(dec, 0, 2, 0, 0, 0, 0, 0, std.u32.MAX, 16, empty, mut dst64.view_of_mut())
+    vp8_fancy_rows_strip(dec, 0, 2, 0, 0, 0, 0, std.u32.MAX, 0, std.u32.MAX, empty, mut dst64.view_of_mut())
+    vp8_fancy_rows_strip(dec, 0, 2, 0, 0, 0, 0, 0, 0, 16, [255u8; 4], mut dst64.view_of_mut())
+    dec.height = std.u32.MAX
+    vp8_fancy_rows_strip(dec, std.u32.MAX - 3, std.u32.MAX, std.u32.MAX - 3, 0, (std.u32.MAX - 3) / 2, 0, 0, 0, 16, empty, mut dst64.view_of_mut())
+    vp8_fancy_rows_strip(dec, std.u32.MAX - 3, std.u32.MAX - 1, std.u32.MAX - 3, 0, (std.u32.MAX - 3) / 2, 0, 0, 0, 16, empty, mut dst64.view_of_mut())
+
+    // webp_pal{4,2,1}_rgba_row safety + sentinels + exact full-row output
+    webp_pal4_rgba_row(empty32, 0, false, pair4, pal, mut empty_mut.view_of_mut())
+    webp_pal4_rgba_row(empty32, std.u64.MAX, true, pair4, pal, mut dst64.view_of_mut())
+    webp_pal2_rgba_row(empty32, 0, 4, pair2, pal, mut dst64.view_of_mut())
+    webp_pal2_rgba_row(empty32, std.u64.MAX, 1, pair2, pal, mut dst64.view_of_mut())
+    webp_pal1_rgba_row(empty32, 0, 8, pair1, pal, mut dst64.view_of_mut())
+    webp_pal1_rgba_row(empty32, std.u64.MAX, 1, pair1, pal, mut dst64.view_of_mut())
+    for i in 0..dst64.len() { assert dst64[i] == 0x5au8 }
+    let short_d4: Vec<u8> = Vec.filled(7, 0xeeu8)
+    webp_pal4_rgba_row([0x00001200u32], 1, false, pair4, pal, mut short_d4.view_of_mut())
+    for i in 0..short_d4.len() { assert short_d4[i] == 0xeeu8 }
+    let short_d2: Vec<u8> = Vec.filled(15, 0xeeu8)
+    webp_pal2_rgba_row([0x00001200u32], 1, 0, pair2, pal, mut short_d2.view_of_mut())
+    for i in 0..short_d2.len() { assert short_d2[i] == 0xeeu8 }
+    let short_d1: Vec<u8> = Vec.filled(31, 0xeeu8)
+    webp_pal1_rgba_row([0x00001200u32], 1, 0, pair1, pal, mut short_d1.view_of_mut())
+    for i in 0..short_d1.len() { assert short_d1[i] == 0xeeu8 }
+
+    for i in 0..256u64 { pal[i] = 0xff000000u32 | (i.to_u32() * 0x010101u32) }
+    for b in 0..256u64 { pair4[b] = pal[b & 15].to_u64() | (pal[b >> 4].to_u64() << 32) }
+    for b in 0..16u64 { pair2[b] = pal[b & 3].to_u64() | (pal[b >> 2].to_u64() << 32) }
+    for b in 0..4u64 { pair1[b] = pal[b & 1].to_u64() | (pal[b >> 1].to_u64() << 32) }
+    let src6: [u32; 6] = [0x00002100, 0x00004300, 0x00006500, 0x00008700, 0x0000a900, 0x0000cb00]
+    let out4: Vec<u8> = Vec.filled(52, 0xeeu8)
+    webp_pal4_rgba_row(src6, 5, true, pair4, pal, mut out4.view_of_mut())
+    for k in 0..11u64 {
+        let v = (k + 1).to_u8()
+        assert out4[k * 4] == v && out4[k * 4 + 1] == v && out4[k * 4 + 2] == v && out4[k * 4 + 3] == 0xff
+    }
+    for i in 44..52u64 { assert out4[i] == 0xeeu8 }
+    let out2: Vec<u8> = Vec.filled(96, 0xeeu8)
+    webp_pal2_rgba_row(src6, 5, 2, pair2, pal, mut out2.view_of_mut())
+    for k in 0..22u64 {
+        let v = (((src6[k / 4] >> 8) >> ((k & 3) * 2).to_u32()) & 3).to_u8()
+        assert out2[k * 4] == v && out2[k * 4 + 1] == v && out2[k * 4 + 2] == v && out2[k * 4 + 3] == 0xff
+    }
+    for i in 88..96u64 { assert out2[i] == 0xeeu8 }
+    let out1: Vec<u8> = Vec.filled(180, 0xeeu8)
+    webp_pal1_rgba_row(src6, 5, 3, pair1, pal, mut out1.view_of_mut())
+    for k in 0..43u64 {
+        let v = (((src6[k / 8] >> 8) >> (k & 7).to_u32()) & 1).to_u8()
+        assert out1[k * 4] == v && out1[k * 4 + 1] == v && out1[k * 4 + 2] == v && out1[k * 4 + 3] == 0xff
+    }
+    for i in 172..180u64 { assert out1[i] == 0xeeu8 }
+
+    // vp8_simple_mb_y_vert / horiz exact match vs vp8_filter246_loop/vp8_filter2
+    let sf = l3_smooth_bytes(32 * 24, 73)
+    let sr = l3_smooth_bytes(32 * 24, 73)
+    vp8_simple_mb_y_vert(mut sf.view_of_mut(), 4 * 32 + 8, 32, true, 40)
+    vp8_simple_mb_y_horiz(mut sf.view_of_mut(), 4 * 32 + 8, 32, true, 40)
+    vp8_filter2(mut sr.view_of_mut(), 16, 44, 4 * 32 + 8, 32, 1)
+    vp8_filter2(mut sr.view_of_mut(), 16, 40, 4 * 32 + 12, 32, 1)
+    vp8_filter2(mut sr.view_of_mut(), 16, 40, 4 * 32 + 16, 32, 1)
+    vp8_filter2(mut sr.view_of_mut(), 16, 40, 4 * 32 + 20, 32, 1)
+    vp8_filter2(mut sr.view_of_mut(), 16, 44, 4 * 32 + 8, 1, 32)
+    vp8_filter2(mut sr.view_of_mut(), 16, 40, 8 * 32 + 8, 1, 32)
+    vp8_filter2(mut sr.view_of_mut(), 16, 40, 12 * 32 + 8, 1, 32)
+    vp8_filter2(mut sr.view_of_mut(), 16, 40, 16 * 32 + 8, 1, 32)
+    for i in 0..sf.len() { assert sf[i] == sr[i] }
+
+    // vp8_filter_mb_uv_vert_s non-vacuous parity vs vp8_filter_uv_v_s
+    // (standard u8 path and level=300 fallback)
+    for lv in [40i32, 300] {
+        let cb0 = l3_smooth_bytes(16 * 8, 73)
+        let cr0 = l3_smooth_bytes(16 * 8, 199)
+        let r0: [u8; 12] = [100, 100, 100, 100, 112, 112, 112, 112, 124, 124, 124, 124]
+        let r1: [u8; 12] = [100, 100, 100, 106, 118, 124, 124, 130, 142, 148, 148, 148]
+        let r2: [u8; 12] = [60, 60, 60, 60, 160, 160, 160, 160, 160, 160, 160, 160]
+        let r3: [u8; 12] = [20, 20, 20, 20, 200, 200, 200, 200, 200, 200, 200, 200]
+        for k in 0..12u64 {
+            cb0[4 + k] = r0[k]; cr0[4 + k] = r0[k] + 8
+            cb0[16 + 4 + k] = r1[k]; cr0[16 + 4 + k] = r1[k] + 8
+            cb0[32 + 4 + k] = r2[k]; cr0[32 + 4 + k] = r2[k] + 8
+            cb0[48 + 4 + k] = r3[k]; cr0[48 + 4 + k] = r3[k] + 8
+        }
+        let d1 = vp8_test_filter_dec(32, 16)
+        let d2 = vp8_test_filter_dec(32, 16)
+        for i in 0..128u64 { d1.cb[i] = cb0[i]; d1.cr[i] = cr0[i]; d2.cb[i] = cb0[i]; d2.cr[i] = cr0[i] }
+        let d1_cb = move d1.cb
+        let d1_cr = move d1.cr
+        let d1_cbv = d1_cb.view_of_mut()
+        let d1_crv = d1_cr.view_of_mut()
+        vp8_filter_mb_uv_vert_s(mut d1_cbv, mut d1_crv, 8, 16, true, lv, 120, 2)
+        d1.cb = move d1_cb
+        d1.cr = move d1_cr
+        let d2_cb = move d2.cb
+        let d2_cr = move d2.cr
+        let d2_cbv = d2_cb.view_of_mut()
+        let d2_crv = d2_cr.view_of_mut()
+        vp8_filter_uv_v_s(mut d2_cbv, mut d2_crv, lv + 4, 120, 2, 8, 16, false)
+        vp8_filter_uv_v_s(mut d2_cbv, mut d2_crv, lv, 120, 2, 12, 16, true)
+        d2.cb = move d2_cb
+        d2.cr = move d2_cr
+        assert !d1.cb.view_of().eq(cb0.view_of()) && !d1.cr.view_of().eq(cr0.view_of())
+        assert d1.cb[6] != cb0[6] && d1.cr[6] != cr0[6]
+        assert d1.cb[16 + 7] != cb0[16 + 7] && d1.cb[16 + 6] == cb0[16 + 6]
+        assert d1.cr[16 + 7] != cr0[16 + 7] && d1.cr[16 + 6] == cr0[16 + 6]
+        if lv == 300 {
+            assert d1.cb[32 + 7] != cb0[32 + 7] && d1.cr[32 + 7] != cr0[32 + 7]
+        } else {
+            assert d1.cb[32 + 7] == cb0[32 + 7] && d1.cr[32 + 7] == cr0[32 + 7]
+        }
+        assert d1.cb[48 + 7] == cb0[48 + 7] && d1.cr[48 + 7] == cr0[48 + 7]
+        assert d1.cb.view_of().eq(d2.cb.view_of()) && d1.cr.view_of().eq(d2.cr.view_of())
+    }
+
+    // Error precedence: malformed VP8 + unsupported ALPH compression (2) still fails Malformed
+    let bad_vp8_alph: [u8; 58] = [
+        'R', 'I', 'F', 'F', 50, 0, 0, 0, 'W', 'E', 'B', 'P',
+        'V', 'P', '8', 'X', 10, 0, 0, 0, 0x10, 0, 0, 0, 1, 0, 0, 1, 0, 0,
+        'A', 'L', 'P', 'H', 2, 0, 0, 0, 0x02, 0x00,
+        'V', 'P', '8', ' ', 10, 0, 0, 0,
+        0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x02, 0x00, 0x02, 0x00,
+    ]
+    assert (try image.decode(bad_vp8_alph, image.Caps.default())) is .Err(.Malformed)
+}
