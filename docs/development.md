@@ -1,5 +1,7 @@
 # Development
 
+For the experimental Blood port, run `blood check`, `blood lint`, and `blood build` from the repository root. Run `./syntheraqr --version` to verify the local binary.
+
 ## Commands
 
 ```sh
@@ -9,7 +11,7 @@ cargo test                  # 11 tests: round-trip decode, colors, SVG, gradient
 cargo clippy --all-targets  # must stay at zero warnings
 ```
 
-## Architecture
+## Architecture (Rust)
 
 | Module | Purpose |
 | --- | --- |
@@ -20,6 +22,17 @@ cargo clippy --all-targets  # must stay at zero warnings
 | `src/block.rs` | Half-block `▀` fallback renderer with 24-bit color |
 | `src/update.rs` | Self-update: GitHub API version check, download, sanity check, atomic replace (`ureq`, manual JSON parse) |
 | `tests/roundtrip.rs` | Integration tests using `rqrr` to decode generated images |
+
+## Architecture (Blood port, under development)
+
+| Path | Purpose |
+| --- | --- |
+| `src_blood/main.blood` | CLI parsing/dispatch, generate/decode flow, preview/output wiring |
+| `src_blood/qr.blood` | QR rendering/layout/shapes/gradient logic (parity target with Rust/web engine) |
+| `src_blood/output.blood` | PNG/JPG/WebP + SVG output |
+| `src_blood/terminal.blood` / `src_blood/block.blood` | Kitty preview + half-block fallback |
+| `ffi/` | C shims for QR encode/decode and terminal probing/size |
+| `package.blood` / `workspace.blood` / `deps/` | Blood package/workspace and vendored deps for local builds |
 
 ## Conventions
 

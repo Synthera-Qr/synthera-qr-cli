@@ -17,6 +17,7 @@ preview, and save QR codes entirely from the command line.
 - Save as **PNG, JPG, SVG, or WebP** (all rendered locally, no network)
 - Fully **offline** for generating, previewing, saving, and decoding — only
   `update` and installing require the internet (see [Offline](#offline))
+- **Blood port (under active development)**: experimental Blood rewrite in `src_blood/` + C FFI shims (Rust CLI remains the stable baseline)
 
 ## Install
 
@@ -52,9 +53,18 @@ terminal preview, offline behavior, and development notes.
 
 ## Build
 
+Rust (stable CLI):
+
 ```sh
 cargo build --release
 # binary at target/release/syntheraqr
+```
+
+Blood port (under development):
+
+```sh
+blood build
+# binary at ./syntheraqr
 ```
 
 ## Usage

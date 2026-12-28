@@ -1,5 +1,7 @@
 # Offline & network
 
+Both builds generate, preview, save, and decode QR codes locally. Shell completions and self-update are available only in the Rust CLI.
+
 ## Works fully offline
 
 Everything you'd use day-to-day is computed locally by the binary — no

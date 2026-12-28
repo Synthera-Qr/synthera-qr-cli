@@ -1,5 +1,7 @@
 # Install
 
+> Blood port status: under active development. The installer and `syntheraqr update` flow below apply to the Rust release binary.
+
 Linux and macOS:
 
 ```sh
@@ -22,9 +24,18 @@ Installs to `~/.local/bin/syntheraqr`. The installer:
 
 ## Build from source
 
+Rust (stable):
+
 ```sh
 cargo build --release
 # binary at target/release/syntheraqr
+```
+
+Blood port (under development):
+
+```sh
+~/.blood/bin/blood build
+# binary at ./syntheraqr
 ```
 
 Requires a Rust toolchain: <https://rustup.rs>
@@ -41,6 +52,6 @@ syntheraqr update --force     # reinstall even if already up to date
 verifies it runs (`--version`), and atomically replaces the running
 executable — safe to run while the binary is in use.
 
-> **Note:** self-update exists in 0.2.0+. If you installed an older version,
+> **Note:** self-update exists in 0.2.0+ (Rust release binary). If you installed an older version,
 > reinstall once with the curl command above, then `syntheraqr update` works
 > forever after.

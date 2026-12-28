@@ -1,5 +1,7 @@
 # Terminal preview
 
+To test the Blood build in a terminal, run `./syntheraqr --force-block "Preview"` or use `--force-kitty` in a compatible terminal.
+
 When stdout is a TTY, syntheraqr renders the QR inline automatically. The
 preview strips the quiet zone so the code fills the screen; saved files keep
 your `--margin`. A status line (`QR 21×21 modules · ECC M · 260 px`) is

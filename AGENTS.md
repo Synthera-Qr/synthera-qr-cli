@@ -4,12 +4,7 @@ Guidance for AI coding agents working in this repository.
 
 ## Project overview
 
-**syntheraqr** is a CLI QR code generator written in Rust — the terminal sibling
-of the web app [SyntheraQr](https://github.com/goldstac/SyntheraQr) (plain
-HTML/Tailwind + `qr-code-styling` JS, hosted on GitHub Pages/Netlify at
-https://syntheraqr.netlify.app). Feature parity with the web version is a core
-goal — the raster **and** SVG rendering replicate `qr-code-styling@1.5.0`'s
-drawing algorithm exactly (see `src/qr.rs`).
+**syntheraqr** is a CLI QR code generator. The stable/reference implementation is written in Rust (`src/`), and an experimental **Blood port is under active development** (`src_blood/`, `package.blood`, `ffi/`). It is the terminal sibling of the web app [SyntheraQr](https://github.com/goldstac/SyntheraQr) (plain HTML/Tailwind + `qr-code-styling` JS, hosted on GitHub Pages/Netlify at https://syntheraqr.netlify.app). Feature parity with the web version is a core goal — the raster **and** SVG rendering replicate `qr-code-styling@1.5.0`'s drawing algorithm exactly (see `src/qr.rs` / `src_blood/qr.blood`).
 
 What it does:
 
@@ -34,11 +29,20 @@ What it does:
 
 ## Commands
 
+Rust (stable):
+
 ```sh
 cargo build                 # debug
 cargo build --release       # stripped binary: target/release/syntheraqr
 cargo test                  # integration tests in tests/roundtrip.rs
 cargo clippy --all-targets  # must be zero warnings
+```
+
+Blood port (under development):
+
+```sh
+~/.blood/bin/blood check    # or `blood check` if on PATH
+~/.blood/bin/blood build   # builds ./syntheraqr
 ```
 
 Keep clippy at 0 warnings and all tests green before finishing any change.
@@ -79,6 +83,11 @@ Keep clippy at 0 warnings and all tests green before finishing any change.
   reinstall once via the installer.
 - `tests/roundtrip.rs` — decode generated images with `rqrr` and assert the
   content round-trips; also color/margin/alpha/SVG/gradient/layout checks
+- `src_blood/` — Blood port (under development): `main.blood`, `qr.blood`,
+  `output.blood`, `decode.blood`, `terminal.blood`, `block.blood`, `util.blood`.
+- `ffi/` — C FFI shims used by the Blood port (QR encode/decode + terminal helpers).
+- `package.blood` / `workspace.blood` — Blood package/workspace metadata.
+- `deps/` — vendored Blood packages (`image`, `verify`) for local Blood builds.
 
 ## Key behaviors (don't break these)
 

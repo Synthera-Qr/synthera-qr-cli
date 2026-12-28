@@ -1,5 +1,7 @@
 # Usage
 
+> Note: examples below apply to the Rust CLI (stable). The Blood port is under active development and may lag on some commands/options (e.g. `update`/completions).
+
 ## Quick start
 
 ```sh
