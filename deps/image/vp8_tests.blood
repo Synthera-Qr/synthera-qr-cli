@@ -258,7 +258,7 @@ test "VP8 inverse transforms keep libwebp's signed lane boundaries" {
     assert dec_pos.ybr[0] == 0
     // End-to-end token-partition flip (254 -> 204) overflowing i16 in vp8_butterfly4.
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/webp/lossy/simple-rgb.webp")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/webp/lossy/simple-rgb.webp")?
         bytes[388] = 204
         let image = decode(bytes, Caps.default())?
         let at = (18 * 100 + 26) * 4
@@ -268,7 +268,7 @@ test "VP8 inverse transforms keep libwebp's signed lane boundaries" {
 
 test "VP8 odd final row blends with the preceding chroma row" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/webp/lossy/odd-17x15.webp")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/webp/lossy/odd-17x15.webp")?
         let frame = decode(bytes, Caps.default())?
         let at = 14 * 17 * 4
         assert frame.pixels.view_of()[at..at + 4].eq([119u8, 178, 183, 255])

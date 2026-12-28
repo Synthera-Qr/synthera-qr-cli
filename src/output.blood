@@ -1,5 +1,10 @@
 namespace syntheraqr
 
+pub fn save_bytes(fmt: OutFormat, qr: view QrMatrix, opts: view RenderOptions) -> Vec<u8> fails { image.Error, BadInput } {
+    if fmt is .Svg { return std.bytes.of_str(to_svg(qr, opts)?) }
+    encode_output(render(qr, opts)?, fmt, qr, opts)?
+}
+
 pub fn encode_output(img: image.Image, fmt: OutFormat, qr: view QrMatrix, opts: view RenderOptions) -> Vec<u8> fails { image.Error, BadInput } {
     match fmt {
         .Svg => {
@@ -90,7 +95,7 @@ pub fn to_svg(qr: view QrMatrix, opts: view RenderOptions) -> str fails { BadInp
             s.push("\"/><stop offset=\"100%\" stop-color=\"")
             s.push(fg2)
             s.push("\"/></linearGradient></defs>\n")
-            "url(#g)".clone()
+            "url(#g)"
         },
         .None => fg.clone(),
     }

@@ -17,7 +17,7 @@ preview, and save QR codes entirely from the command line.
 - Save as **PNG, JPG, SVG, or WebP** (all rendered locally, no network)
 - Fully **offline** for generating, previewing, saving, and decoding — only
   `update` and installing require the internet (see [Offline](#offline))
-- **Blood port (under active development)**: experimental Blood rewrite in `src_blood/` + C FFI shims (Rust CLI remains the stable baseline)
+- **Blood Edition** with vendored image codecs and C libraries for QR encoding and decoding
 
 ## Install
 
@@ -28,7 +28,7 @@ curl -fsSL https://syntheraqr.netlify.app/install | bash
 ```
 
 Installs to `~/.local/bin/syntheraqr` (prebuilt binary from GitHub
-Releases, falling back to a source build if no binary matches your system).
+Releases). For the development version, [build from source](#build).
 
 ## Offline
 
@@ -53,18 +53,13 @@ terminal preview, offline behavior, and development notes.
 
 ## Build
 
-Rust (stable CLI):
-
-```sh
-cargo build --release
-# binary at target/release/syntheraqr
-```
-
-Blood port (under development):
+Use [Blood](https://github.com/anomalyco/blood) v0.0.25 and a C compiler. The updater also needs `curl`.
 
 ```sh
 blood build
 # binary at ./syntheraqr
+./syntheraqr --version  # ASCII logo, Blood Edition version, and slogan
+./syntheraqr --help     # same banner plus commands and options
 ```
 
 ## Usage
@@ -162,8 +157,9 @@ syntheraqr decode qr.png | wc -c   # pipe it like any text
 ## Tests
 
 ```sh
-cargo test      # round-trip decode (rqrr), colors, transparency, SVG structure, gradients
-cargo clippy    # zero warnings
+blood check
+blood test -k syntheraqr
+blood lint
 ```
 
 ## License

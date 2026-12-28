@@ -1,0 +1,28 @@
+namespace syntheraqr
+
+pub fn completions(shell: str) -> str fails { BadInput } {
+    let words = "decode update --check --force --fg --fg2 --bg --transparent --style --error --size --margin --output --format --stdout --no-show --force-kitty --force-block --open --quiet --help --version --completions -e -s -m -o -f -q -h -V"
+    if shell == "powershell" {
+        return r#"Register-ArgumentCompleter -Native -CommandName syntheraqr -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    'WORDS' -split ' ' | Where-Object { $_ -like "$wordToComplete*" }
+}
+"#.replace("WORDS", words)
+    }
+    if shell == "elvish" {
+        return r#"set edit:completion:arg-completer[syntheraqr] = {|@args| put WORDS }
+"#.replace("WORDS", words)
+    }
+    let kind: cli.Shell = match shell {
+        "bash" => .Bash,
+        "fish" => .Fish,
+        "zsh" => .Zsh,
+        _ => fail BadInput {},
+    }
+    let spec = cli.with_version(cli.describe<Args>("syntheraqr"), VERSION)
+    let _ = cli.sub(mut spec, cli.ROOT_CMD, "decode", "Read a QR image")
+    let cmd = cli.sub(mut spec, cli.ROOT_CMD, "update", "Update from GitHub Releases")
+    let _ = cli.arg(mut spec, cmd, "check", .Flag, cli.Attrs { role: .Flag {} })
+    let _ = cli.arg(mut spec, cmd, "force", .Flag, cli.Attrs { role: .Flag {} })
+    cli.complete(spec, kind)
+}

@@ -1,0 +1,108 @@
+namespace syntheraqr
+
+priv fn test_options() -> RenderOptions {
+    RenderOptions {
+        fg: [15u8, 23u8, 42u8],
+        fg2: Option.None,
+        bg: Option.Some([248u8, 250u8, 252u8]),
+        style: .Rounded,
+        margin: 4u32,
+        size: 260u32,
+    }
+}
+
+test "release tags compare numerically and reject malformed input" {
+    assert compare_versions("v0.10.0", "0.9.9")? == 1
+    assert compare_versions(VERSION, VERSION)? == 0
+    assert compare_versions("v0.2.9", VERSION)? == -1
+    assert (try version_parts("v1.2")) is .Err(_)
+    assert (try version_parts("v1.2.3/other")) is .Err(_)
+}
+
+test "five completion scripts include subcommands and options" {
+    for shell in ["bash", "fish", "zsh", "powershell", "elvish"] {
+        let script = completions(shell)?
+        assert script.contains("syntheraqr")
+        assert script.contains("decode")
+        assert script.contains("update")
+        assert script.contains("style")
+        assert script.contains("force")
+    }
+    assert (try completions("other")) is .Err(_)
+}
+
+test "pixel margins center modules and reject undersized canvases" {
+    let pair = layout(260, 4, 21)?
+    assert pair.0 == 12
+    assert pair.1 == 4
+    assert (try layout(20, 0, 21)) is .Err(_)
+    assert (try layout(28, 4, 21)) is .Err(_)
+}
+
+test "all module styles round trip through PNG" {
+    provide { QrShim } {
+        provide { std.Unsafe } {
+            let qr = encode_text("Blood QR", .Medium)?
+            let opts = test_options()
+            for style in [DotStyle.Square, DotStyle.Rounded, DotStyle.Dots] {
+                opts.style = style
+                let img = render(qr, opts)?
+                assert img.pixels[0] == 248
+                assert img.pixels[3] == 255
+                let png = encode_output(img, .Png, qr, opts)?
+                assert decode_bytes(png.view_of())? == "Blood QR"
+            }
+        }
+    }
+}
+
+test "transparent gradient exports preserve alpha and flatten JPEG on white" {
+    provide { QrShim } {
+        provide { std.Unsafe } {
+            let qr = encode_text("gradient", .High)?
+            let opts = test_options()
+            opts.bg = .None
+            opts.fg2 = .Some([90, 30, 120])
+            assert module_color(opts, 0, 0, qr.size)[0] == 15
+            assert module_color(opts, qr.size - 1, qr.size - 1, qr.size)[0] == 90
+            let svg = to_svg(qr, opts)?
+            assert svg.starts_with("<svg")
+            assert svg.contains("userSpaceOnUse")
+            assert svg.contains("url(#g)")
+            assert svg.contains("</svg>")
+            let img = render(qr, opts)?
+            assert img.pixels[3] == 0
+            for fmt in [OutFormat.Png, OutFormat.Webp, OutFormat.Jpg] {
+                let bytes = encode_output(img, fmt, qr, opts)?
+                let decoded = image.decode(bytes.view_of(), image.Caps.default())?
+                assert decoded.w == opts.size
+                if fmt is .Jpg {
+                    assert decoded.pixels[0] > 240
+                    assert decoded.pixels[3] == 255
+                } else {
+                    assert decoded.pixels[3] == 0
+                }
+            }
+        }
+    }
+}
+
+test "updater preserves the installed file on a version mismatch and replaces it on success" {
+    provide { std.sys.Host } {
+        provide { std.os.Libc } {
+            let dir = std.os.temp_dir(std.sys.temp_dir(), "syntheraqr-test")?
+            defer { let _ = try std.os.remove_all(dir) }
+            let exe = std.path.join(dir, "installed")
+            let path = std.path.join(dir, "candidate")
+            std.sys.write_text(exe, "original")?
+            let script = "#!/bin/sh\necho 'Synthera QR 1.2.30 | Blood Edition'\n"
+            std.sys.write_text(path, script)?
+            let rejected = try { install_candidate(path, exe, "v1.2.3")?; false } catch { BadInput {} => true, _ => ? }
+            assert rejected
+            assert std.sys.Fs.read_text(exe)? == "original"
+            install_candidate(path, exe, "v1.2.30")?
+            assert std.sys.Fs.read_text(exe)? == script
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
+}

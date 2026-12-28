@@ -26,7 +26,7 @@ uint8_t *qr_encode_text(const uint8_t *text, size_t len, int ecc) {
         case 3: e = qrcodegen_Ecc_HIGH; break;
         default: e = qrcodegen_Ecc_MEDIUM; break;
     }
-    bool ok = qrcodegen_encodeText(s, temp, qrcode, e, qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX, qrcodegen_Mask_AUTO, true);
+    bool ok = qrcodegen_encodeText(s, temp, qrcode, e, qrcodegen_VERSION_MIN, qrcodegen_VERSION_MAX, qrcodegen_Mask_AUTO, false);
     free(s);
     free(temp);
     if (!ok) { free(qrcode); return NULL; }

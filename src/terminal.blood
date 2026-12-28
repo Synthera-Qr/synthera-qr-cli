@@ -1,6 +1,7 @@
 namespace syntheraqr
 
 extern service TermShim {
+    fn executable() -> std.ffi.Ptr<u8> = "syntheraqr_exe"
     fn columns() -> i32 = "term_columns"
     fn rows() -> i32 = "term_rows"
     fn stdout_is_tty() -> i32 = "term_stdout_is_tty"
@@ -46,7 +47,7 @@ pub fn term_supports_kitty(force_kitty: bool, force_block: bool) -> bool needs {
     TermShim.kitty_probe() != 0
 }
 
-pub fn term_transmit_kitty(png: [u8], img_size: u32) needs { std.sys.Stdio, std.sys.Env, TermShim } fails { std.sys.IoError } {
+pub fn term_transmit_kitty(png: [u8], img_size: u32) needs { std.sys.Stdio, TermShim } fails { std.sys.IoError } {
     let cols: f64 = term_columns().to_f64()
     let rows_t: f64 = term_rows().to_f64()
     let cols_avail: f64 = if cols * 0.75 > 20.0 { cols * 0.75 } else { 20.0 }
@@ -85,7 +86,7 @@ pub fn term_transmit_kitty(png: [u8], img_size: u32) needs { std.sys.Stdio, std.
             c.push(if last { "0" } else { "1" })
             c
         } else {
-            if last { "m=0".clone() } else { "m=1".clone() }
+            if last { "m=0" } else { "m=1" }
         }
         let out: str = "\x1b_G"
         out.push(control)

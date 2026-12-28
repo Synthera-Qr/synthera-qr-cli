@@ -209,10 +209,10 @@ test "l2 top2 IDCT matches the full column butterfly" {
 
 test "l2 truncated progressive and restart-boundary streams fail as malformed" {
     provide { std.sys.SystemFs } {
-        let progressive = std.sys.Fs.read("pkg/image/fixtures/jpeg/progressive.jpg")?
+        let progressive = std.sys.Fs.read("deps/image/fixtures/jpeg/progressive.jpg")?
         assert decode_is_malformed(progressive.view_of()[0..progressive.len() - 2])
 
-        let restart = std.sys.Fs.read("pkg/image/fixtures/jpeg/restart.jpg")?
+        let restart = std.sys.Fs.read("deps/image/fixtures/jpeg/restart.jpg")?
         let marker: u64 = restart.len()
         let i: u64 = 2
         while i + 1 < restart.len() {
@@ -231,25 +231,25 @@ test "l2 truncated progressive and restart-boundary streams fail as malformed" {
 
 test "l2 decoded fixture pixel hashes stay bit exact" {
     provide { std.sys.SystemFs } {
-        let tiny = std.sys.Fs.read("pkg/image/fixtures/jpeg/tiny.jpg")?
+        let tiny = std.sys.Fs.read("deps/image/fixtures/jpeg/tiny.jpg")?
         assert decode_sha(tiny)? == "a1aeeb1cba2f22b77da2833f0e4b25e95cc7fc344da2e39735136cc01f66ac7a"
-        let baseline = std.sys.Fs.read("pkg/image/fixtures/jpeg/baseline.jpg")?
+        let baseline = std.sys.Fs.read("deps/image/fixtures/jpeg/baseline.jpg")?
         assert decode_sha(baseline)? == "0ddf34d77bba465243147ccd42d6e6d6542d8be3cf3d740f68baf5460045452f"
-        let gray = std.sys.Fs.read("pkg/image/fixtures/jpeg/gray.jpg")?
+        let gray = std.sys.Fs.read("deps/image/fixtures/jpeg/gray.jpg")?
         assert decode_sha(gray)? == "141b4923705381b46e4904ea9605fa890e2505566159b3727c90a80b4dbf411e"
-        let progressive = std.sys.Fs.read("pkg/image/fixtures/jpeg/progressive.jpg")?
+        let progressive = std.sys.Fs.read("deps/image/fixtures/jpeg/progressive.jpg")?
         assert decode_sha(progressive)? == "0ddf34d77bba465243147ccd42d6e6d6542d8be3cf3d740f68baf5460045452f"
-        let restart = std.sys.Fs.read("pkg/image/fixtures/jpeg/restart.jpg")?
+        let restart = std.sys.Fs.read("deps/image/fixtures/jpeg/restart.jpg")?
         assert decode_sha(restart)? == "0ddf34d77bba465243147ccd42d6e6d6542d8be3cf3d740f68baf5460045452f"
-        let restart_a = std.sys.Fs.read("pkg/image/fixtures/jpeg/restart-run-a.jpg")?
+        let restart_a = std.sys.Fs.read("deps/image/fixtures/jpeg/restart-run-a.jpg")?
         assert decode_sha(restart_a)? == "85d0011e741d1b30adaa18eb608d95cb266ecf8ea767ae8547041c9795879ab2"
-        let restart_b = std.sys.Fs.read("pkg/image/fixtures/jpeg/restart-run-b.jpg")?
+        let restart_b = std.sys.Fs.read("deps/image/fixtures/jpeg/restart-run-b.jpg")?
         assert decode_sha(restart_b)? == "a359c4beb501517d7e8eb74f94790b9be83bc0ba127997a478119f1cd2742b1e"
-        let cmyk = std.sys.Fs.read("pkg/image/fixtures/jpeg/cmyk-1.jpg")?
+        let cmyk = std.sys.Fs.read("deps/image/fixtures/jpeg/cmyk-1.jpg")?
         assert decode_sha(cmyk)? == "e3764cdf7d0624da6d20b3abc65f3727f5197cad5f447dcec1cda190df755100"
-        let ycck = std.sys.Fs.read("pkg/image/fixtures/jpeg/ycck.jpg")?
+        let ycck = std.sys.Fs.read("deps/image/fixtures/jpeg/ycck.jpg")?
         assert decode_sha(ycck)? == "36676059aa90dc837c7f0e730ff5e71d64c8e13a26066b748f24c9fd1387c573"
-        let y444 = std.sys.Fs.read("pkg/image/fixtures/jpeg/444.jpg")?
+        let y444 = std.sys.Fs.read("deps/image/fixtures/jpeg/444.jpg")?
         assert decode_sha(y444)? == "ca18bb605b9533595dff2b05a4ff5014bba2d56ce0fdc1228db5376bf4fe398c"
     }
 }
@@ -268,7 +268,7 @@ test "l2 encode roundtrip keeps the fixed CRC" {
 
 test "l2 progressive 4:2:0 DC refine ignores Td selector >= 4" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/progressive.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/progressive.jpg")?
         let patched = 0u32
         let i: u64 = 2
         while i + 2 < bytes.len() && bytes[i] == 0xff {
@@ -634,8 +634,8 @@ test "l2 odd sizes, flat, smooth, and restart parity" {
     }
     // Restart-interval fixture matches the non-restart baseline fixture bit-for-bit.
     provide { std.sys.SystemFs } {
-        let base_jpg = std.sys.Fs.read("pkg/image/fixtures/jpeg/baseline.jpg")?
-        let rst_jpg = std.sys.Fs.read("pkg/image/fixtures/jpeg/restart.jpg")?
+        let base_jpg = std.sys.Fs.read("deps/image/fixtures/jpeg/baseline.jpg")?
+        let rst_jpg = std.sys.Fs.read("deps/image/fixtures/jpeg/restart.jpg")?
         assert decode_sha(base_jpg.view_of())? == decode_sha(rst_jpg.view_of())?
     }
 }

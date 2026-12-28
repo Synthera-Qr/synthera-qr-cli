@@ -435,7 +435,7 @@ test "decode_source rejects same-length header substitutions" {
         expect_decode_malformed(webp_lossless_bytes.view_of(), bad.view_of(), caps)?
     }
     provide { std.sys.SystemFs } {
-        let webp_lossy_bytes = std.sys.Fs.read("pkg/image/fixtures/webp/lossy/simple-rgb.webp")?
+        let webp_lossy_bytes = std.sys.Fs.read("deps/image/fixtures/webp/lossy/simple-rgb.webp")?
         for pos in [0u64, 8, 12] {
             let bad = webp_lossy_bytes.clone()
             bad[pos] ^= 0x01u8

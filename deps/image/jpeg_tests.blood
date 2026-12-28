@@ -52,7 +52,7 @@ pub fn with_uncovered_components(bytes: [u8]) -> Vec<u8> {
 
 test "uncovered components must have quantization tables" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/gray.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/gray.jpg")?
         let result: Result<image.Image, image.Error> = try { .Ok(image.decode(with_uncovered_components(bytes), image.Caps.default())?) } catch { err => .Err(err) }
         match result {
             .Err(.Malformed) => assert true,
@@ -64,7 +64,7 @@ test "uncovered components must have quantization tables" {
 test "JPEG decode counts markers on both sides of the inspected frame header" {
     provide { std.sys.SystemFs } {
         // APP0, DQT, SOF, two DHTs and SOS. EOI does not consume a slot.
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/tiny.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/tiny.jpg")?
         let caps = image.Caps { max_chunks: 5 }
         assert image.inspect(bytes, caps)?.w == 8
         assert (try image.decode(bytes, caps)) is .Err(.Malformed)
@@ -74,7 +74,7 @@ test "JPEG decode counts markers on both sides of the inspected frame header" {
 
 test "zero quantization values match libjpeg" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/tiny.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/tiny.jpg")?
         for i in 24..88 { bytes[i] = 0 }
         let decoded = image.decode(bytes, image.Caps.default())?
         for i in 0..decoded.pixels.len() {
@@ -85,7 +85,7 @@ test "zero quantization values match libjpeg" {
 
 test "invalid entropy codes use the libjpeg zero symbol" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/gray.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/gray.jpg")?
         // Single-byte flip (0x20 -> 0xfe) triggers left_long_code recover_invalid and finishes decode.
         bytes[416] = 0xfe
         let decoded = image.decode(bytes, image.Caps.default())?
@@ -96,8 +96,8 @@ test "invalid entropy codes use the libjpeg zero symbol" {
 
 test "baseline JPEG uses default Huffman tables when DHT is absent" {
     provide { std.sys.SystemFs } {
-        let encoded = std.sys.Fs.read("pkg/image/fixtures/jpeg/no-dht.jpg")?
-        let expected = std.sys.Fs.read("pkg/image/fixtures/jpeg/baseline.jpg")?
+        let encoded = std.sys.Fs.read("deps/image/fixtures/jpeg/no-dht.jpg")?
+        let expected = std.sys.Fs.read("deps/image/fixtures/jpeg/baseline.jpg")?
         let actual_image = image.decode(encoded, image.Caps.default())?
         let expected_image = image.decode(expected, image.Caps.default())?
         assert actual_image.pixels.len() == expected_image.pixels.len()
@@ -166,7 +166,7 @@ test "JPEG encode roundtrips RGBA input" {
 
 test "public decode returns full JPEG" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/tiny.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/tiny.jpg")?
         let decoded = image.decode(bytes, image.Caps.default())?
         assert decoded.w == 8 && decoded.h == 8 && decoded.pixels.len() == 256
     }
@@ -174,7 +174,7 @@ test "public decode returns full JPEG" {
 
 test "tiny baseline JPEG decodes" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/tiny.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/tiny.jpg")?
         let decoded = image.jpeg_decode(bytes, image.Caps.default(), 8)?
         assert decoded.w == 8 && decoded.h == 8
         assert decoded.pixels.len() == 256
@@ -183,7 +183,7 @@ test "tiny baseline JPEG decodes" {
 
 test "full IDCT saturates a large AC excursion in a restart interval" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/restart-run-b.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/restart-run-b.jpg")?
         let decoded = image.decode(bytes, image.Caps.default())?
         let at = (0u64 * 227 + 3) * 4
         assert std.bytes.eq(decoded.pixels.view_of()[at..at + 4], [255u8, 52, 206, 255])
@@ -194,7 +194,7 @@ test "full IDCT saturates a large AC excursion in a restart interval" {
 
 test "CMYK multiplies by inverted black with nearest-byte rounding" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/cmyk-1.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/cmyk-1.jpg")?
         let decoded = image.decode(bytes, image.Caps.default())?
         assert std.bytes.eq(decoded.pixels.view_of()[140..144], [170u8, 187, 158, 255])
         let scalar = image.jpeg_decode(bytes, image.Caps.default(), 8)?
@@ -236,11 +236,11 @@ test "decode_into matches decode byte-for-byte across odd dimensions and fixture
     }
     provide { std.sys.SystemFs } {
         for path in [
-            "pkg/image/fixtures/jpeg/gray.jpg",
-            "pkg/image/fixtures/jpeg/progressive.jpg",
-            "pkg/image/fixtures/jpeg/cmyk-1.jpg",
-            "pkg/image/fixtures/jpeg/restart.jpg",
-            "pkg/image/fixtures/jpeg/tiny.jpg",
+            "deps/image/fixtures/jpeg/gray.jpg",
+            "deps/image/fixtures/jpeg/progressive.jpg",
+            "deps/image/fixtures/jpeg/cmyk-1.jpg",
+            "deps/image/fixtures/jpeg/restart.jpg",
+            "deps/image/fixtures/jpeg/tiny.jpg",
         ] {
             let bytes = std.sys.Fs.read(path)?
             let expected = image.decode(bytes, caps)?
@@ -562,7 +562,7 @@ test "huff_decode rejects out-of-range bounds, inverted cursors, and oversized b
 
 test "decode_frame rejects mismatched headers and enforces max_pixels on frame dimensions" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/baseline.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/baseline.jpg")?
         let (hdr, probe_frame) = image.jpeg.read_frame(bytes, image.Caps.default())?
         let _ = move probe_frame
         assert hdr.w > 1 && hdr.h > 1 && hdr.channels == 3
@@ -601,7 +601,7 @@ test "decode_frame rejects mismatched headers and enforces max_pixels on frame d
         assert decoded.w == hdr.w && decoded.h == hdr.h
 
         // 4-channel CMYK and YCCK frames match header.channels == frame.components.len().
-        for path in ["pkg/image/fixtures/jpeg/cmyk-1.jpg", "pkg/image/fixtures/jpeg/ycck.jpg"] {
+        for path in ["deps/image/fixtures/jpeg/cmyk-1.jpg", "deps/image/fixtures/jpeg/ycck.jpg"] {
             let raw = std.sys.Fs.read(path)?
             let (ch_hdr, ch_frame) = image.jpeg.read_frame(raw, image.Caps.default())?
             assert ch_hdr.channels == 4

@@ -1,7 +1,5 @@
 # Usage
 
-> Note: examples below apply to the Rust CLI (stable). The Blood port is under active development and may lag on some commands/options (e.g. `update`/completions).
-
 ## Quick start
 
 ```sh
@@ -58,6 +56,8 @@ syntheraqr decode qr.jpg | wc -c
 Self-update from GitHub Releases — see [Install](install.md#updating).
 
 ### Completions
+
+Choose `bash`, `zsh`, `fish`, `powershell`, or `elvish`.
 
 ```sh
 syntheraqr --completions bash > /etc/bash_completion.d/syntheraqr

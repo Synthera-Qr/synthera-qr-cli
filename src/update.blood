@@ -1,0 +1,97 @@
+namespace syntheraqr
+
+pub const VERSION: str = "0.3.0"
+
+priv fn version_parts(tag: str) -> Vec<u64> fails { BadInput } {
+    let text = if tag.starts_with("v") { tag[1..].clone() } else { tag.clone() }
+    let parts = text.split(".")
+    if parts.len() != 3 { fail BadInput {} }
+    let values: Vec<u64> = []
+    for part in parts {
+        if part.len() == 0 { fail BadInput {} }
+        for c in part.chars() {
+            if c < '0' || c > '9' { fail BadInput {} }
+        }
+        values.push(std.num.parse_u64(part) ?? fail BadInput {})
+    }
+    values
+}
+
+priv fn compare_versions(tag: str, current: str) -> i32 fails { BadInput } {
+    let a = version_parts(tag)?
+    let b = version_parts(current)?
+    for i in 0..3 {
+        if a[i] > b[i] { return 1 }
+        if a[i] < b[i] { return -1 }
+    }
+    0
+}
+
+priv fn executable_path() -> str needs { TermShim, std.Unsafe } fails { NotFound, std.Malformed } {
+    let ptr = TermShim.executable()
+    if std.ffi.Ptr.is_null(ptr) { fail NotFound {} }
+    let bytes: Vec<u8> = []
+    loop (i: u64 = 0) {
+        let b = std.ffi.Ptr.read<u8>(std.ffi.Ptr.add<u8>(ptr, i))
+        if b == 0 { break }
+        bytes.push(b)
+        continue(i + 1)
+    }
+    std.text.from_utf8(bytes)?
+}
+
+priv fn invoke(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(program)
+    if program != "curl" { std.sys.timeout(mut cmd, 10_000_000_000) }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.Process.run(cmd)?.stdout
+}
+
+pub fn update(args: [str]) needs { std.sys.Stdio, std.sys.Process, std.os.Libc, TermShim, std.Unsafe, std.sys.Env } fails { BadInput, std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.os.Errno, NotFound, std.Malformed } {
+    let check = false
+    let force = false
+    for i in 1..args.len {
+        if args[i] == "--check" { check = true }
+        else if args[i] == "--force" { force = true }
+        else { fail BadInput {} }
+    }
+    let repo = "Synthera-Qr/synthera-qr-cli"
+    let body = invoke("curl", ["-q", "-fsSL", "--proto", "=https", "--max-time", "15", "https://api.github.com/repos/$repo/releases/latest"])?
+    let tag = std.json.Cursor.new(body).field("tag_name")?.as_str()?
+    let order = compare_versions(tag, VERSION)?
+    std.sys.Stdio.write_out("syntheraqr $VERSION (installed)\n")?
+    if order > 0 { std.sys.Stdio.write_out("syntheraqr $tag (available)\n")? }
+    else if order < 0 { std.sys.Stdio.write_out("installed version is newer than the latest release ($tag)\n")? }
+    else { std.sys.Stdio.write_out("you are up to date\n")? }
+    if check || (!force && order <= 0) { return }
+
+    let os = if std.os.macos() { "macos" } else if std.os.linux() { "linux" } else { fail BadInput {} }
+    let arch = match std.os.host_arch() {
+        .Some(.X86_64) => "x86_64",
+        .Some(.Aarch64) => "aarch64",
+        .None => fail BadInput {},
+    }
+    let asset = "syntheraqr-$os-$arch"
+    let exe = executable_path()?
+    let dir = std.os.temp_dir(std.path.parent(exe)?, ".syntheraqr-update")?
+    defer { let _ = try std.os.rmdir(dir) }
+    let path = std.path.join(dir, asset)
+    defer { std.os.unlink_quiet(path) }
+    let url = "https://github.com/$repo/releases/download/$tag/$asset"
+    let _ = invoke("curl", ["-q", "-fsSL", "--proto", "=https", "--max-time", "120", "-o", path.clone(), url])?
+    install_candidate(path, exe, tag)?
+    std.sys.Stdio.write_out("updated to $tag\n")?
+}
+
+priv fn install_candidate(path: str, exe: str, tag: str) needs { std.sys.Process, std.os.Libc } fails { std.sys.IoError, std.sys.Nonzero, std.os.Errno, BadInput } {
+    let _ = invoke("chmod", ["755", path.clone()])?
+    let banner = invoke(path, ["--version"])?
+    let expected = if tag.starts_with("v") { tag[1..].clone() } else { tag.clone() }
+    for line in banner.lines() {
+        if line == "syntheraqr $expected" || line == "Synthera QR $expected | Blood Edition" {
+            std.os.rename(path, exe)?
+            return
+        }
+    }
+    fail BadInput {}
+}

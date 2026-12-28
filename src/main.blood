@@ -99,7 +99,9 @@ pub fn main() -> u8 {
                     },
                     std.Malformed { at } => { std.sys.Stdio.eprintln("syntheraqr: malformed input at byte $at"); 1u8 },
                     NotFound {} => { std.sys.Stdio.eprintln("syntheraqr: not found"); 1u8 },
-                    std.sys.Nonzero { .. } => { std.sys.Stdio.eprintln("syntheraqr: command failed"); 1u8 },
+                    std.os.Errno { code } => { std.sys.Stdio.eprintln("syntheraqr: update failed (errno $code)"); 1u8 },
+                    std.json.Bad { .. } => { std.sys.Stdio.eprintln("syntheraqr: invalid release response"); 1u8 },
+                    std.sys.Nonzero { output } => { std.sys.Stdio.eprintln("syntheraqr: command failed: ${output.stderr}"); 1u8 },
                     _ => { std.sys.Stdio.eprintln("syntheraqr: image encode/decode failed"); 1u8 },
                 }
                         return code
@@ -110,32 +112,42 @@ pub fn main() -> u8 {
     }
 }
 
-fn run() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Process, QrShim, TermShim, std.Unsafe } fails { BadInput, std.sys.IoError, std.Malformed, NotFound, image.Error, std.sys.Nonzero } {
+fn run() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Process, QrShim, TermShim, std.Unsafe } fails { BadInput, std.sys.IoError, std.Malformed, NotFound, image.Error, std.sys.Nonzero, std.os.Errno, std.json.Bad } {
     let args_vec: Vec<str> = cli_args()
-    if wants_help(args_vec.view_of()) {
-        std.sys.Stdio.write_out(LOGO)?
-        std.sys.Stdio.write_out("syntheraqr 0.3.0\n\n")?
-        print_help()?
+    for arg in args_vec.view_of() {
+        if arg == "--" { break }
+        if arg == "-V" || arg == "--version" { print_banner()?; return }
+        if arg == "-h" || arg == "--help" {
+            print_banner()?
+            print_help()?
+            return
+        }
+    }
+    if args_vec.len() == 2 && args_vec[0] == "--completions" {
+        std.sys.Stdio.write_out(completions(args_vec[1])?)?
         return
     }
-    // quick decode/update handling
+    if args_vec.len() == 1 && args_vec[0].starts_with("--completions=") {
+        std.sys.Stdio.write_out(completions(args_vec[0][14..].clone())?)?
+        return
+    }
     if args_vec.len() >= 1u64 && args_vec[0u64] == "decode" {
-        if args_vec.len() < 2u64 { fail BadInput {} }
+        if args_vec.len() != 2u64 { fail BadInput {} }
         let content = decode_file(args_vec[1u64])?
         std.sys.Stdio.write_out(content)?
         std.sys.Stdio.write_out("\n")?
         return
     }
     if args_vec.len() >= 1u64 && args_vec[0u64] == "update" {
-        std.sys.Stdio.eprintln("syntheraqr: self-update is not yet implemented in the Blood port; reinstall via the installer")
+        update(args_vec.view_of())?
         return
     }
 
     let parsed: Args = try { cli.parse<Args>(args_vec)? } catch {
         cli.Usage { kind, message, .. } => {
             match kind {
-                cli.UsageKind.Help { .. } => { std.sys.Stdio.write_out(LOGO)?; std.sys.Stdio.write_out(message)?; return },
-                cli.UsageKind.Version => { std.sys.Stdio.write_out("syntheraqr 0.3.0\n")?; return },
+                cli.UsageKind.Help { .. } => { print_banner()?; std.sys.Stdio.write_out(message)?; return },
+                cli.UsageKind.Version => { print_banner()?; return },
                 cli.UsageKind.Completion { .. } => { std.sys.Stdio.write_out(message)?; return },
                 cli.UsageKind.Error { .. } => { std.sys.Stdio.eprintln(message); fail BadInput {} },
             }
@@ -169,7 +181,10 @@ fn run() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Pr
 
     let opts = RenderOptions { fg, fg2, bg, style, margin: margin_u, size: size_u }
     let qr = encode_text(text, ecc)?
-    let img = render(qr, opts)?
+    if (try layout(opts.size, opts.margin, qr.size)) is .Err(_) {
+        std.sys.Stdio.eprintln("syntheraqr: the canvas is too small")
+        fail BadInput {}
+    }
 
     let stdout_tty: bool = term_stdout_is_tty()
 
@@ -179,7 +194,7 @@ fn run() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Pr
                 .Some(f) => parse_format(f)?,
                 .None => infer_format(path)?,
             }
-            let bytes = encode_output(img, fmt, qr, opts)?
+            let bytes = save_bytes(fmt, qr, opts)?
             std.sys.Fs.write(path, bytes)?
             if !parsed.quiet {
                 let kb: f64 = bytes.len().to_f64() / 1024.0
@@ -190,7 +205,7 @@ fn run() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Pr
         .None => {
             if parsed.to_stdout || !stdout_tty {
                 let fmt: OutFormat = match parsed.format { .Some(f) => parse_format(f)?, .None => .Png }
-                let bytes = encode_output(img, fmt, qr, opts)?
+                let bytes = save_bytes(fmt, qr, opts)?
                 std.sys.Stdio.write_out(bytes.view_of())?
                 return
             }
@@ -233,20 +248,14 @@ fn cli_args() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-fn wants_help(args: [str]) -> bool {
-    let i: u64 = 0u64
-    let saw: bool = false
-    loop (j: u64 = 0u64) {
-        if j >= args.len { break saw }
-        let a: str = args[j]
-        if a == "-h" || a == "--help" || a == "-V" || a == "--version" { break true }
-        continue(j + 1u64)
-    }
+fn print_banner() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(LOGO)?
+    std.sys.Stdio.write_out("Synthera QR $VERSION | Blood Edition\nFrom terminal to scan in a heartbeat.\n")?
 }
 
 fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("Usage: syntheraqr [OPTIONS] [TEXT] [COMMAND]\n\n")?
-    std.sys.Stdio.write_out("Commands:\n  decode <IMAGE>  Decode a QR code image file and print its content\n  update          Check for/apply updates (not yet in Blood port)\n\n")?
+    std.sys.Stdio.write_out("\nUsage: syntheraqr [OPTIONS] [TEXT] [COMMAND]\n\n")?
+    std.sys.Stdio.write_out("Commands:\n  decode <IMAGE>  Decode a QR code image file and print its content\n  update [--check] [--force]  Check for or install a release\n\n")?
     std.sys.Stdio.write_out("Options:\n")?
     std.sys.Stdio.write_out("  --fg <HEX>            Foreground color (default #0f172a)\n")?
     std.sys.Stdio.write_out("  --fg2 <HEX>           Secondary color for diagonal gradient\n")?
@@ -264,7 +273,7 @@ fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("  -q, --quiet           Suppress informational messages\n")?
     std.sys.Stdio.write_out("  --force-kitty         Force kitty graphics preview\n")?
     std.sys.Stdio.write_out("  --force-block         Force half-block preview\n")?
-    std.sys.Stdio.write_out("  -h, --help            Print help\n  -V, --version         Print version\n")?
+    std.sys.Stdio.write_out("  --completions <SHELL>  bash, zsh, fish, powershell, elvish\n  -h, --help            Print help\n  -V, --version         Print version\n")?
 }
 
 fn prompt_text() -> str needs { std.sys.Stdio, TermShim } fails { std.sys.IoError, BadInput } {
@@ -293,9 +302,7 @@ fn read_line_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, Bad
         if n == 0u64 { break }
         // check for newline
         let v = buf.view_of()
-        let i: u64 = 0u64
-        let found: bool = false
-        loop (j: u64 = 0u64) {
+        let found: bool = loop (j: u64 = 0u64) {
             if j >= v.len { break false }
             if v[j] == 10u8 { break true }
             continue(j + 1u64)

@@ -1,7 +1,5 @@
 # Offline & network
 
-Both builds generate, preview, save, and decode QR codes locally. Shell completions and self-update are available only in the Rust CLI.
-
 ## Works fully offline
 
 Everything you'd use day-to-day is computed locally by the binary — no
@@ -19,7 +17,7 @@ internet, no external services, no CDN assets, no runtime fonts:
 
 | Command | Why |
 | --- | --- |
-| `syntheraqr update` | Fetches the latest version from the GitHub API and downloads the new binary |
+| `syntheraqr update` | Fetches the latest version from the GitHub API and downloads a new binary when needed |
 | Installing (`curl …/install \| bash`) | Downloads the installer and the binary |
 
 That's it. Generate, style, save, preview, and decode all work on a plane,

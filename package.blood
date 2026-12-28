@@ -1,17 +1,17 @@
-/// syntheraqr: QR code generator CLI with terminal preview (Blood port).
+/// syntheraqr: QR code generator CLI with terminal preview (Blood Edition).
 Package {
     name: "syntheraqr"
     version: "0.3.0"
-    src: "src_blood"
+    src: "src"
     entry: "syntheraqr.main"
     deps: [Dep { name: "image" }]
     caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random]
-    test_caps: [.Fs, .Env, .Stdio, .Clock]
+    test_caps: [.Process, .Fs, .Env, .Stdio, .Clock]
     ffi: Ffi {
         symbols: [
             "qr_encode_text", "qr_free",
             "qr_decode_luma", "qr_free_str",
-            "term_columns", "term_rows", "term_stdout_is_tty", "term_stdin_is_tty", "term_kitty_probe"
+            "term_columns", "term_rows", "term_stdout_is_tty", "term_stdin_is_tty", "term_kitty_probe", "syntheraqr_exe"
         ]
         common: Link {
             c_sources: [

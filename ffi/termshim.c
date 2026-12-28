@@ -67,3 +67,22 @@ int term_kitty_probe(void) {
     tcsetattr(STDIN_FILENO, TCSANOW, &orig);
     return found;
 }
+
+#include <limits.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+const char *syntheraqr_exe(void) {
+    static char resolved[PATH_MAX];
+#ifdef __APPLE__
+    char path[PATH_MAX];
+    uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0) return NULL;
+    return realpath(path, resolved);
+#elif defined(__linux__)
+    return realpath("/proc/self/exe", resolved);
+#else
+    return NULL;
+#endif
+}

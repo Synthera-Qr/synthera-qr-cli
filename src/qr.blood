@@ -23,17 +23,6 @@ pub struct RenderOptions {
     pub size: u32,
 }
 
-pub fn RenderOptions.default() -> RenderOptions {
-    RenderOptions {
-        fg: [15u8, 23u8, 42u8],
-        fg2: Option.None,
-        bg: Option.Some([248u8, 250u8, 252u8]),
-        style: .Rounded,
-        margin: 4u32,
-        size: 260u32,
-    }
-}
-
 pub struct QrMatrix {
     pub size: u32,
     pub version: i32,
@@ -96,7 +85,7 @@ priv fn ctx_at(i: u32, j: u32, count: u32) -> Ctx {
 }
 
 pub fn layout(size: u32, margin: u32, count: u32) -> (u32, u32) fails { BadInput } {
-    if count > size { fail BadInput {} }
+    if margin > size / 2 || count > size { fail BadInput {} }
     let min_size: u32 = if size > margin * 2u32 { size - margin * 2u32 } else { 0u32 }
     let dot_size: u32 = if count == 0u32 { 0u32 } else { min_size / count }
     if dot_size == 0u32 { fail BadInput {} }
@@ -256,7 +245,7 @@ priv fn module_color(opts: view RenderOptions, mx: u32, my: u32, n: u32) -> [u8;
     }
 }
 
-pub fn render(qr: view QrMatrix, opts: view RenderOptions) -> image.Image fails { BadInput } {
+pub fn render(qr: view QrMatrix, opts: view RenderOptions) -> image.Image fails { BadInput, image.Error } {
     let count: u32 = qr.size
     let size: u32 = opts.size
     let pair = layout(size, opts.margin, count)?
@@ -265,7 +254,7 @@ pub fn render(qr: view QrMatrix, opts: view RenderOptions) -> image.Image fails 
 
     let ss: u32 = {
         let raw: u32 = if size == 0u32 { 16u32 } else { 4608u32 / size }
-        if raw < 2u32 { 2u32 } else if raw > 16u32 { 16u32 } else { raw }
+        if raw < 1u32 { 1u32 } else if raw > 16u32 { 16u32 } else { raw }
     }
     let c: u32 = size * ss
     let d: u32 = dot_size * ss
@@ -277,7 +266,6 @@ pub fn render(qr: view QrMatrix, opts: view RenderOptions) -> image.Image fails 
         .None => [0u8, 0u8, 0u8, 0u8],
     }
     let total: u64 = c.to_u64() * c.to_u64() * 4u64
-    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
     // fill background
     let pixels: Vec<u8> = Vec.with_capacity<u8>(total)
     loop (i: u64 = 0u64) {
@@ -326,61 +314,10 @@ pub fn render(qr: view QrMatrix, opts: view RenderOptions) -> image.Image fails 
     }
 
     let big = image.Image { w: c, h: c, pixels: pixels }
-    scale_down_premul(big, size)
+    if c == size { return big }
+    image.resample(big, size, size, .Lanczos)?
 }
 
-priv fn scale_down_premul(move src: image.Image, size: u32) -> image.Image {
-    if src.w == size && src.h == size { return src }
-    let premul: Vec<u8> = Vec.with_capacity<u8>(src.pixels.len())
-    loop (i: u64 = 0u64) {
-        if i + 4u64 > src.pixels.len() { break }
-        let r: u8 = src.pixels[i]
-        let g: u8 = src.pixels[i + 1u64]
-        let b: u8 = src.pixels[i + 2u64]
-        let a: u8 = src.pixels[i + 3u64]
-        let ai: u32 = a.to_u32()
-        if ai == 0u32 {
-            premul.push(0u8); premul.push(0u8); premul.push(0u8); premul.push(0u8)
-        } else if ai == 255u32 {
-            premul.push(r); premul.push(g); premul.push(b); premul.push(a)
-        } else {
-            premul.push(((r.to_u32() * ai) / 255u32).to_u8())
-            premul.push(((g.to_u32() * ai) / 255u32).to_u8())
-            premul.push(((b.to_u32() * ai) / 255u32).to_u8())
-            premul.push(a)
-        }
-        continue(i + 4u64)
-    }
-    let premul_img = image.Image { w: src.w, h: src.h, pixels: premul }
-    let resized = try {
-        image.resample(premul_img, size, size, .Lanczos)?
-    } catch {
-        _ => image.Image { w: size, h: size, pixels: Vec.filled<u8>(size.to_u64() * size.to_u64() * 4u64, 0u8) },
-    }
-    let out: Vec<u8> = Vec.with_capacity<u8>(resized.pixels.len())
-    loop (i: u64 = 0u64) {
-        if i + 4u64 > resized.pixels.len() { break }
-        let r: u32 = resized.pixels[i].to_u32()
-        let g: u32 = resized.pixels[i + 1u64].to_u32()
-        let b: u32 = resized.pixels[i + 2u64].to_u32()
-        let a: u32 = resized.pixels[i + 3u64].to_u32()
-        if a == 0u32 || a == 255u32 {
-            out.push(resized.pixels[i]); out.push(resized.pixels[i + 1u64]); out.push(resized.pixels[i + 2u64]); out.push(resized.pixels[i + 3u64])
-        } else {
-            let rr: u32 = (r * 255u32) / a
-            let gg: u32 = (g * 255u32) / a
-            let bb: u32 = (b * 255u32) / a
-            out.push(if rr > 255u32 { 255u8 } else { rr.to_u8() })
-            out.push(if gg > 255u32 { 255u8 } else { gg.to_u8() })
-            out.push(if bb > 255u32 { 255u8 } else { bb.to_u8() })
-            out.push(a.to_u8())
-        }
-        continue(i + 4u64)
-    }
-    image.Image { w: resized.w, h: resized.h, pixels: out }
-}
-
-// FFI to qrencode shim
 extern service QrShim {
     fn encode_text(text: [u8], ecc: i32) -> std.ffi.Ptr<u8> = "qr_encode_text"
     fn qr_free(p: std.ffi.Ptr<u8>) = "qr_free"

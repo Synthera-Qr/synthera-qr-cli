@@ -1,13 +1,8 @@
 # SyntheraQr CLI — Docs
 
-Ultra-modern QR code generator for the terminal (Rust, with a Blood port under active development). The CLI sibling of
+Ultra-modern QR code generator for the terminal written in Blood. The CLI sibling of
 [SyntheraQr](https://github.com/goldstac/SyntheraQr) — the same rendering
 engine, right in your shell.
-
-## Status
-
-- Rust CLI: stable baseline
-- Blood port: **under active development** (CLI parity work in progress)
 
 ## Getting started
 
@@ -18,7 +13,7 @@ engine, right in your shell.
 
 ## Development
 
-- [Build & test](development.md) — cargo commands, architecture, tests
+- [Build & test](development.md) — Blood commands, architecture, tests
 
 ## Quick reference
 
@@ -27,6 +22,6 @@ syntheraqr "text"                 # inline preview
 syntheraqr "text" -o qr.png       # save as PNG (also JPG/SVG/WebP)
 syntheraqr decode qr.png          # read a QR back to text
 syntheraqr update                 # self-update from GitHub Releases
-curl -fsSL https://syntheraqr.netlify.app/install | bash   # install (Rust release)
-~/.blood/bin/blood build                                  # build Blood port (dev)
+curl -fsSL https://syntheraqr.netlify.app/install | bash   # install published release
+~/.blood/bin/blood build                                  # build from source
 ```

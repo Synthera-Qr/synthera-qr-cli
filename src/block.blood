@@ -2,7 +2,7 @@ namespace syntheraqr
 
 const BLOCK: str = "\u{2580}"
 
-pub fn print_block(img: image.Image, max_cols: u32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn print_block(img: image.Image, max_cols: u32) needs { std.sys.Stdio } fails { std.sys.IoError, image.Error } {
     let w: u32 = img.w
     let h: u32 = img.h
     let target_w: u32 = if w < max_cols { w } else { if max_cols < 1u32 { 1u32 } else { max_cols } }
@@ -11,7 +11,7 @@ pub fn print_block(img: image.Image, max_cols: u32) needs { std.sys.Stdio } fail
         let r: u32 = (v + 0.5).to_i64().to_u32()
         if r < 2u32 { 2u32 } else { r }
     }
-    let scaled = if target_w == w && target_h == h { img } else { scale_nearest(img, target_w, target_h) }
+    let scaled = if target_w == w && target_h == h { img } else { image.resample(img, target_w, target_h, .Bilinear)? }
 
     std.sys.Stdio.write_out("\n")?
     let rows: u32 = (target_h + 1u32) / 2u32
@@ -91,25 +91,4 @@ fn push_repeat(mut s: str, part: str, n: u64) {
         s.push(part)
         continue(i + 1u64)
     }
-}
-
-fn scale_nearest(img: image.Image, tw: u32, th: u32) -> image.Image {
-    let out: Vec<u8> = Vec.filled<u8>(tw.to_u64() * th.to_u64() * 4u64, 0u8)
-    loop (y: u32 = 0u32) {
-        if y >= th { break }
-        let sy: u32 = ((y.to_u64() * img.h.to_u64()) / th.to_u64()).to_u32()
-        loop (x: u32 = 0u32) {
-            if x >= tw { break }
-            let sx: u32 = ((x.to_u64() * img.w.to_u64()) / tw.to_u64()).to_u32()
-            let p = pixel_at(img, sx, sy)
-            let idx: u64 = (y.to_u64() * tw.to_u64() + x.to_u64()) * 4u64
-            if idx + 4u64 <= out.len() {
-                let d: [u8] = out.items.slice_mut(idx, idx + 4u64)
-                d[0] = p[0]; d[1] = p[1]; d[2] = p[2]; d[3] = p[3]
-            }
-            continue(x + 1u32)
-        }
-        continue(y + 1u32)
-    }
-    image.Image { w: tw, h: th, pixels: out }
 }

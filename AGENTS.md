@@ -1,139 +1,29 @@
 # AGENTS.md
 
-Guidance for AI coding agents working in this repository.
+SyntheraQr is a Blood CLI for generating, styling, previewing and decoding QR codes. Read [the development guide](docs/development.md) for the source map and build commands. The web reference is [SyntheraQr](https://github.com/goldstac/SyntheraQr) using qr-code-styling 1.5.0.
 
-## Project overview
+## Workflow
 
-**syntheraqr** is a CLI QR code generator. The stable/reference implementation is written in Rust (`src/`), and an experimental **Blood port is under active development** (`src_blood/`, `package.blood`, `ffi/`). It is the terminal sibling of the web app [SyntheraQr](https://github.com/goldstac/SyntheraQr) (plain HTML/Tailwind + `qr-code-styling` JS, hosted on GitHub Pages/Netlify at https://syntheraqr.netlify.app). Feature parity with the web version is a core goal — the raster **and** SVG rendering replicate `qr-code-styling@1.5.0`'s drawing algorithm exactly (see `src/qr.rs` / `src_blood/qr.blood`).
+- Use Blood v0.0.25. Run `blood check`, `blood test -k syntheraqr` and `blood lint`. Use a temporary output path for build checks. Keep generated executables out of commits.
+- Update the README and relevant docs when flags or behavior change.
+- Keep comments focused on non-obvious protocol or shape logic.
+- Keep the vendored packages in `deps/` separate from application code. Register native symbols in `package.blood`.
 
-What it does:
+## Rendering and CLI behavior
 
-- Generates a QR code from a text argument, stdin, or an interactive prompt
-- Full web parity: `--fg`/`--bg` colors, `--fg2` gradient, `--transparent`,
-  `--style rounded|square|dots`, `--error L|M|Q|H`, `--margin`, `--size`
-- Saves as PNG / JPG / SVG / WebP (format inferred from `-o` extension,
-  overridable with `-f`); `--open` opens the file with the system viewer
-- Inline terminal preview via the **kitty graphics protocol** with a
-  half-block (`▀`) ANSI truecolor fallback
-- `syntheraqr decode <image>` reads a QR back to text (rqrr)
-- `syntheraqr update [--check] [--force]` self-updates: fetches the latest
-  release tag from the GitHub API, downloads the matching `syntheraqr-<os>-<arch>`
-  asset, sanity-checks it with `--version`, and atomically `rename`s it over
-  the running binary (`src/update.rs`)
-- `--completions bash|zsh|fish|powershell|elvish` prints shell completions
-- Unix-filter style: when stdout is not a TTY, image bytes are written to
-  stdout instead of previewing
-- Installable on Linux/macOS via `curl -fsSL https://syntheraqr.netlify.app/install | bash`
-  (script lives in the web repo `../SyntheraQr/install.sh`; prebuilt binaries
-  are GitHub Release assets named `syntheraqr-<os>-<arch>`)
-
-## Commands
-
-Rust (stable):
-
-```sh
-cargo build                 # debug
-cargo build --release       # stripped binary: target/release/syntheraqr
-cargo test                  # integration tests in tests/roundtrip.rs
-cargo clippy --all-targets  # must be zero warnings
-```
-
-Blood port (under development):
-
-```sh
-~/.blood/bin/blood check    # or `blood check` if on PATH
-~/.blood/bin/blood build   # builds ./syntheraqr
-```
-
-Keep clippy at 0 warnings and all tests green before finishing any change.
-
-## Project layout
-
-- `src/main.rs` — clap CLI definition, orchestration, hex color parsing,
-  `decode` subcommand, shell completions, `--open`/`--quiet` handling
-- `src/lib.rs` — re-exports the library modules (used by integration tests)
-- `src/qr.rs` — QR matrix → styled RGBA bitmap replicating the
-  `qr-code-styling@1.5.0` drawing algorithm. `render` supersamples the canvas
-  (≤4608 px, 16× at 260 px) and Lanczos-downscales, approximating the
-  browser's anti-aliasing. Geometry matches the JS library exactly:
-  `dot_size = floor((size - margin*2) / count)` with leftover pixels centered
-  (**margin is in pixels**, not modules — the web app uses 4). Styles:
-  `Rounded` (neighbor-aware shapes: isolated → circle, 1 neighbor → pill,
-  2 adjacent neighbors → corner-cut square, else square), `Dots` (circles
-  everywhere), `Square` (rectangles). Finder patterns are drawn module-by-
-  module from the `SQUARE_MASK`/`DOT_MASK` tables copied from QRCanvas.ts —
-  keep these tables and the `module_shape`/`covered` logic in sync with the
-  JS if it ever changes. `--fg2` adds a diagonal fg→fg2 gradient per module
-  (`module_color`).
-- `src/output.rs` — PNG/JPG/WebP encoding (`image` crate; JPG flattens alpha
-  onto white) and hand-rolled SVG generator using the same `module_shape`
-  shapes as the raster (paths for pills/corners, circles, rects;
-  `userSpaceOnUse` linearGradient for `--fg2` spanning the matrix area)
-- `src/terminal.rs` — kitty graphics protocol: support detection (env hints
-  like `KITTY_WINDOW_ID`/`WEZTERM_PANE`/`GHOSTTY_RESOURCES_DIR`, then a live
-  `ESC_G a=q` probe with 150 ms termios/poll timeout) and chunked transmission
-  (`m=1`/`m=0`, ≤4096-byte base64 chunks, `q=2`). Display sizing fills ~75%
-  of the terminal assuming 2:1 cells.
-- `src/block.rs` — half-block fallback renderer (upper pixel = `38;2` fg,
-  lower = `48;2` bg, run-length grouped, `▀` glyphs, Triangle downscale)
-- `src/update.rs` — self-update: GitHub API version check, download, sanity
-  check (`--version`), atomic self-replacement via `rename` (Unix). Adds
-  `ureq` (HTTP) and small manual JSON parse — no serde. Update happens only
-  when the installed binary supports it (0.2.0+); older installs must
-  reinstall once via the installer.
-- `tests/roundtrip.rs` — decode generated images with `rqrr` and assert the
-  content round-trips; also color/margin/alpha/SVG/gradient/layout checks
-- `src_blood/` — Blood port (under development): `main.blood`, `qr.blood`,
-  `output.blood`, `decode.blood`, `terminal.blood`, `block.blood`, `util.blood`.
-- `ffi/` — C FFI shims used by the Blood port (QR encode/decode + terminal helpers).
-- `package.blood` / `workspace.blood` — Blood package/workspace metadata.
-- `deps/` — vendored Blood packages (`image`, `verify`) for local Blood builds.
-
-## Key behaviors (don't break these)
-
-- **Preview strips the quiet zone**: the terminal preview re-renders with
-  `margin = 0` so the QR fills the display; saved files keep the user's margin
-  (default 4 pixels). Kitty preview renders at 512 px; the block fallback
-  renders at 2× terminal columns (then Triangle-downscales for cleaner edges).
-  Keep these separate from the saved image.
-- **Rounded/dots style = neighbor-aware shapes + finder modules** in both
-  raster and SVG: the three 7×7 finders and their 3×3 center dots are drawn
-  module-by-module from the `SQUARE_MASK`/`DOT_MASK` tables using the same
-  dot style, exactly like the web engine (do NOT draw them as plain squares —
-  that diverges from the website).
-- **Kitty detection order**: `--force-block` → false, `--force-kitty` → true,
-  env hints, then the protocol probe. Probe only runs when stdin AND stdout
-  are TTYs (uses termios raw mode, restores it after).
-- **`--fg2` gradient**: raster colors per module along the diagonal
-  `(mx+my)/(2(n-1))`; SVG uses one `userSpaceOnUse` linearGradient spanning the
-  matrix bbox (margin excluded) so both stay in sync.
-- **Margin is in pixels** (like `qr-code-styling`), not modules. Layout:
-  `dot_size = floor((size - 2*margin) / count)`, `offset = floor((size -
-  count*dot_size) / 2)`. `render` returns `Result` and errors with "the
-  canvas is too small" when `count > size` or `dot_size == 0` (web parity).
-- Default colors mirror the web app: fg `#0f172a`, bg `#f8fafc`; default ECC
-  Medium, size 260, margin 4.
-- `qrcode::QrCode` is indexed with `(usize, usize)` and returns
-  `qrcode::Color` — compare with `== Color::Dark`, there is no `is_dark()`
-  method on `Color`.
-- Interactive prompt: when no TEXT is given and stdin is a TTY, the tool
-  prompts "Text to encode:" and reads one line (canonical mode).
-
-## Conventions
-
-- Rust edition 2021. Dependencies: `qrcode`, `image` (png/jpeg/webp
-  features), `clap` (derive), `clap_complete`, `base64`, `libc`, `rqrr`
-  (decode subcommand and tests), `ureq` (self-update).
-- No code comments unless they document non-obvious protocol/shape logic
-  (existing comments follow this rule).
-- README.md documents the CLI surface and terminal-support matrix — update it
-  if flags or behavior change.
+- Keep raster and SVG module shapes, finder masks and neighbor-aware rounded styles consistent with the web version. Keep finder rings and center dots styled module by module.
+- Defaults are 260 px, margin 4 px, ECC M, foreground #0f172a and background #f8fafc. Center integer-sized modules. Reject canvases too small for the matrix.
+- Use a diagonal per-module gradient and a userSpaceOnUse SVG gradient spanning the matrix. Flatten JPEG transparency onto white.
+- Saved images keep their margin. Re-render previews with zero margin at 512 px for Kitty or twice the terminal columns for half-blocks.
+- Honor force-block before force-kitty, environment hints and the live probe. Only probe when both streams are terminals. Restore termios and keep Kitty chunks within 4096 bytes.
+- Keep redirected image bytes separate from diagnostics. Prompt for one line only on interactive stdin.
+- Preserve the five completion targets and the updater’s check-only path, version sanity check and atomic replacement.
 
 ## Social / announcements
 
 - When the user asks for a tweet announcing a release or website update,
   draft it in chat (not in this file). Style: punchy opener, what's new in
-  bullet form, a usage/install one-liner, hashtags (#OpenSource #Rust #QRCode
+  bullet form, a usage/install one-liner, hashtags (#OpenSource #Blood #QRCode
   #DevTools #Terminal). Keep the tone energetic but factual.
 
 ## Related resources

@@ -182,7 +182,7 @@ test "normalize skips oversized JPEG candidates" {
 
 test "normalize zero limits return size errors through the ABI" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/tiny.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/tiny.jpg")?
         let out: [u8; 16] = [0; 16]
         let statuses: Vec<i64> = []
         statuses.push(image.abi.c_normalize(bytes, 0, 2000, 5_242_880, 32_000_000, true, 0x00ff_ffff, mut out))
@@ -222,7 +222,7 @@ test "resize and flatten avoid dark alpha fringes" {
 
 test "normalize honors unchanged, disabled and byte-cap outcomes" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/tiny.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/tiny.jpg")?
         assert image.normalize(bytes, image.Limits.default()) is .Unchanged
         let disabled = image.normalize(bytes, image.Limits { max_width: 1, max_height: 1, auto_resize: false })
         if disabled is .SizeError { w, h, .. } { assert w == 8 && h == 8 } else { assert false }
@@ -233,7 +233,7 @@ test "normalize honors unchanged, disabled and byte-cap outcomes" {
 
 test "normalize resizes and emits a decodable image" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/jpeg/tiny.jpg")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/jpeg/tiny.jpg")?
         let normalized = image.normalize(bytes, image.Limits { max_width: 1, max_height: 1 })
         if normalized is .Content { bytes: encoded, mime } {
             assert mime == "image/png"
@@ -321,7 +321,7 @@ test "normalize keeps fitting images beyond JPEG dimensions" {
 
 test "normalize dispatches lossy WebP through image-rs policy" {
     provide { std.sys.SystemFs } {
-        let bytes = std.sys.Fs.read("pkg/image/fixtures/webp/lossy/simple-rgb.webp")?
+        let bytes = std.sys.Fs.read("deps/image/fixtures/webp/lossy/simple-rgb.webp")?
         let limits = image.Limits { max_width: 50, max_height: 50, max_base64_bytes: 1_000_000 }
         let actual = image.normalize(bytes, limits)
         let decoded = image.vp8_decode_container_image_rs(bytes, image.inspect(bytes, image.Caps.default())?, image.Caps.default())?
@@ -339,9 +339,9 @@ test "normalize dispatches lossy WebP through image-rs policy" {
 test "normalize uses PNG for large transparent WebP and GIF" {
     provide { std.sys.SystemFs } {
         let limits = image.Limits { max_width: 300, max_height: 300, max_base64_bytes: 100_000_000 }
-        let webp = std.sys.Fs.read("pkg/image/fixtures/webp/lossy/alpha-512.webp")?
+        let webp = std.sys.Fs.read("deps/image/fixtures/webp/lossy/alpha-512.webp")?
         assert image.normalize(webp, limits) is .Content { mime: "image/png", .. }
-        let gif = std.sys.Fs.read("pkg/image/fixtures/webp/lossy/alpha-512.gif")?
+        let gif = std.sys.Fs.read("deps/image/fixtures/webp/lossy/alpha-512.gif")?
         assert image.normalize(gif, limits) is .Content { mime: "image/png", .. }
     }
 }

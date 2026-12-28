@@ -1,57 +1,36 @@
 # Install
 
-> Blood port status: under active development. The installer and `syntheraqr update` flow below apply to the Rust release binary.
+## Build from source
 
-Linux and macOS:
+To try the Blood Edition before it appears in a release, install [Blood](https://github.com/anomalyco/blood) v0.0.25 and a C compiler. From the repository root, run
+
+```sh
+blood build
+./syntheraqr --version
+mkdir -p ~/.local/bin
+install -m 755 ./syntheraqr ~/.local/bin/syntheraqr
+```
+
+Add `~/.local/bin` to your PATH if needed.
+
+## Published releases
+
+The Linux and macOS installer downloads a published binary. It may be older than the source on `dev`.
 
 ```sh
 curl -fsSL https://syntheraqr.netlify.app/install | bash
 ```
 
-Installs to `~/.local/bin/syntheraqr`. The installer:
-
-1. Detects your OS (Linux/macOS) and architecture (x86_64/aarch64)
-2. Downloads the matching prebuilt binary from GitHub Releases
-3. Falls back to a source build (`cargo build --release`) if no prebuilt
-   binary exists for your platform
-4. Prints a PATH hint if `~/.local/bin` isn't already on your `PATH`
-
-## Environment
-
-| Variable | Effect |
-| --- | --- |
-| `SYNTHERAQR_DEST` | Install destination instead of `~/.local/bin` |
-
-## Build from source
-
-Rust (stable):
-
-```sh
-cargo build --release
-# binary at target/release/syntheraqr
-```
-
-Blood port (under development):
-
-```sh
-~/.blood/bin/blood build
-# binary at ./syntheraqr
-```
-
-Requires a Rust toolchain: <https://rustup.rs>
+Set `SYNTHERAQR_DEST` to override the default destination of `~/.local/bin`.
 
 ## Updating
 
 ```sh
-syntheraqr update --check     # installed vs latest version
-syntheraqr update             # download and install the latest version
-syntheraqr update --force     # reinstall even if already up to date
+syntheraqr update --check     # compare versions without installing
+syntheraqr update             # install a newer release
+syntheraqr update --force     # reinstall the latest published release
 ```
 
-`update` requires an internet connection. It downloads the new binary,
-verifies it runs (`--version`), and atomically replaces the running
-executable — safe to run while the binary is in use.
+The Blood updater uses `curl` over HTTPS and requires write access to the installation directory. It stages the matching asset alongside the executable, runs it with `--version`, checks its banner, then atomically replaces the executable. This sanity check does not verify a digital signature.
 
-> **Note:** self-update exists in 0.2.0+ (Rust release binary). If you installed an older version,
-> reinstall once with the curl command above, then `syntheraqr update` works
-> forever after.
+`--check` takes precedence over `--force`. Using `--force` alone can downgrade a development build to an older release.
