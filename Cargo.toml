@@ -1,6 +1,6 @@
 [package]
 name = "syntheraqr"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Ultra-modern QR code generator CLI with terminal preview (kitty graphics protocol)"
 license = "MIT"

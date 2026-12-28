@@ -1,6 +1,7 @@
 /// syntheraqr: QR code generator CLI with terminal preview (Blood port).
 Package {
     name: "syntheraqr"
+    version: "0.3.0"
     src: "src_blood"
     entry: "syntheraqr.main"
     deps: [Dep { name: "image" }]

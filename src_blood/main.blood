@@ -114,7 +114,7 @@ fn run() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Pr
     let args_vec: Vec<str> = cli_args()
     if wants_help(args_vec.view_of()) {
         std.sys.Stdio.write_out(LOGO)?
-        std.sys.Stdio.write_out("syntheraqr 0.2.0\n\n")?
+        std.sys.Stdio.write_out("syntheraqr 0.3.0\n\n")?
         print_help()?
         return
     }
@@ -135,7 +135,7 @@ fn run() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Pr
         cli.Usage { kind, message, .. } => {
             match kind {
                 cli.UsageKind.Help { .. } => { std.sys.Stdio.write_out(LOGO)?; std.sys.Stdio.write_out(message)?; return },
-                cli.UsageKind.Version => { std.sys.Stdio.write_out("syntheraqr 0.2.0\n")?; return },
+                cli.UsageKind.Version => { std.sys.Stdio.write_out("syntheraqr 0.3.0\n")?; return },
                 cli.UsageKind.Completion { .. } => { std.sys.Stdio.write_out(message)?; return },
                 cli.UsageKind.Error { .. } => { std.sys.Stdio.eprintln(message); fail BadInput {} },
             }
